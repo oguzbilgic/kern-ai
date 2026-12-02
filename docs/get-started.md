@@ -96,6 +96,14 @@ The agent reads every message in channels it's in but only responds when @mentio
 
 The agent auto-accepts room invites. In DMs it behaves like Telegram/Slack DMs; in group rooms it behaves like Slack channels (listens to all, replies when addressed).
 
+## Add Google Chat
+
+1. Create a Pub/Sub topic and pull subscription, a service account with Pub/Sub Subscriber on the subscription, and a Chat app whose connection is Cloud Pub/Sub (step by step in [interfaces.md](/docs/interfaces#google-chat))
+2. Put the service account key file on the host and point `GOOGLE_CHAT_CREDENTIALS` at it
+3. Add `GOOGLE_CHAT_SUBSCRIPTION` and `GOOGLE_CHAT_ALLOWED_USERS` to `.kern/.env` and restart
+
+No public URL is needed: kern pulls events over outbound HTTPS. Only people in `GOOGLE_CHAT_ALLOWED_USERS` can talk to the agent (there is no pairing on Google Chat). In spaces it only sees messages that @mention it.
+
 ## User pairing
 
 Pairing applies to Telegram, Slack, and Matrix. For Telegram and Slack, it only applies to DMs — group rooms are open. For Matrix, pairing is enforced in every room (DMs and group rooms), so an unpaired sender in a shared Matrix room will receive a pairing code there. TUI and web users connect directly — no pairing needed.

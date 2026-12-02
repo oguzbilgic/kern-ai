@@ -195,6 +195,11 @@ MATRIX_ACCESS_TOKEN=syt_...
 NOSTR_NSEC=nsec1...
 # NOSTR_RELAYS=wss://relay.example.com  # optional: overrides nostrRelays config
 # IRC_URL=ircs://myagent@irc.example.com:6697/#homelab  # optional: overrides irc config
+GOOGLE_CHAT_SUBSCRIPTION=projects/my-project/subscriptions/kern-chat-sub
+GOOGLE_CHAT_ALLOWED_USERS=users/123456789012345678901,alice@example.com
+GOOGLE_CHAT_CREDENTIALS=/run/secrets/kern-chat-sa.json  # path to the key file, never the key itself
+# GOOGLE_CHAT_ALLOWED_SPACES=spaces/AAAA  # optional: answer only in these spaces
+# GOOGLE_CHAT_MAX_EVENT_AGE=900  # optional: drop older events (seconds)
 KERN_AUTH_TOKEN=...
 ```
 

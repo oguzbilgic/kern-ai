@@ -18,6 +18,7 @@ Examples from human interfaces:
 [via matrix, matrix:!abc:example.com, user: @oguz:example.com, time: 2026-04-16T21:00:00-07:00]
 [via nostr, nostr:npub1n03…p2sku, user: npub1n03…p2sku, time: 2026-09-06T18:30:00-07:00]
 [via irc, irc:irc.example.com/#homelab, user: irc:irc.example.com/oguz, time: 2026-09-07T13:05:00-07:00]
+[via googlechat, googlechat:spaces/AAAA/threads/BBBB, user: alice@example.com, time: 2026-12-01T09:15:00-08:00]
 [via web, web, user: tui, time: 2026-04-06T14:30:00-07:00]
 [via tui, tui, user: tui, time: 2026-04-06T14:30:00-07:00]
 ```
@@ -41,6 +42,7 @@ The agent sees who's talking, from which channel, and when — and adapts behavi
 | `matrix` | `matrix:<roomId>` | `src/interfaces/matrix.ts` | Matrix user |
 | `nostr` | `nostr:<npub>` | `src/interfaces/nostr.ts` | Nostr DM sender |
 | `irc` | `irc:<host>/<target>` | `src/interfaces/irc.ts` | IRC user (DM or channel) |
+| `googlechat` | `googlechat:<space>` or `googlechat:<space>/threads/<id>` | `src/interfaces/google-chat.ts` | Allowlisted Google Chat user (DM or @mention in a space) |
 | `cli` | `cli` | `src/interfaces/cli.ts` | CLI invocation |
 | `web` | `web` | HTTP POST to `/message` | Web UI user |
 | `tui` | `tui` | HTTP POST to `/message` | TUI client |
@@ -123,6 +125,7 @@ How each interface populates the internal message fields and SSE events:
 | matrix | `event.sender` (mxid) | `roomId` | `matrix:<roomId>` | `matrix` |
 | nostr | sender `npub` | sender `npub` | `nostr:<npub>` | `nostr` |
 | irc | `irc:<host>/<account>` or `irc:<host>/~<nick>` | `<host>/<nick-or-channel>` | `irc:<host>/<nick-or-channel>` | `irc` |
+| googlechat | sender email (lowercased), or `users/<id>` if the event has no email | `spaces/<id>`, or `spaces/<id>/threads/<id>` in named spaces | `googlechat:<chatId>` | `googlechat` |
 | cli | `"cli"` | `"cli"` | `"terminal"` | `cli` |
 | tui | `"tui"` | — | `"tui"` | `tui` |
 | web | `"tui"` | — | `"web"` | `web` |
@@ -133,6 +136,7 @@ Notes:
 - Nostr DMs have no room concept — a conversation *is* the counterparty, so `userId` and `chatId` are both the sender's `npub`.
 - IRC nicks are not identities — anyone can claim one. The `userId` is keyed on the server-verified account from the IRCv3 `account-tag`; an unauthenticated sender gets `~<nick>` instead and is never auto-paired. Both are namespaced by server host so multiple IRC networks can't collide.
 - TUI and web submit messages over HTTP without a `chatId` — they always represent the operator.
+- Google Chat channels are per thread in named spaces, so a message in one thread is never folded into a turn for another. DMs and group chats use the space. The display name is never used as an identity: anyone can set it.
 
 ## TUI
 
@@ -416,3 +420,86 @@ This depends on the server supporting `account-tag` (Ergo, Solanum/Libera, InspI
 - **No media.** Text only.
 - **No history replay.** Messages sent while the agent is disconnected are lost — IRC has no store-and-forward (barring server-side history extensions, which aren't used).
 - **No streaming.** Replies arrive as complete messages, not token by token.
+
+## Google Chat
+
+A Google Chat app that receives events from a Cloud Pub/Sub **pull** subscription and replies through the Chat API. Every connection is outbound HTTPS, so it works on a host with no inbound network access: no webhook, no public URL.
+
+- Interface: `googlechat`, channel: `googlechat:spaces/<id>` (DMs, group chats) or `googlechat:spaces/<id>/threads/<id>` (named spaces), user: sender email or `users/<id>`
+
+### Setup
+
+You need a Google Cloud project in the same Google Workspace organization as the people who will talk to the agent. The names below (`my-project`, `kern-chat`, `kern-chat-sub`) are placeholders.
+
+1. **Enable APIs.** In the Google Cloud console, enable the **Google Chat API** and the **Cloud Pub/Sub API**.
+2. **Create a topic.** Pub/Sub → Topics → Create topic, e.g. `kern-chat`. Use one topic per Chat app.
+3. **Create a pull subscription.** Pub/Sub → Subscriptions → Create: topic `kern-chat`, delivery type **Pull**, acknowledgement deadline **60 seconds**, and turn on **exactly-once delivery** (recommended). Note the full name: `projects/my-project/subscriptions/kern-chat-sub`.
+4. **Create a service account for kern.** IAM → Service accounts → Create, e.g. `kern-chat`. Give it **no project roles**. Then, on the *subscription's* Permissions (not the topic, not the project), grant it **Pub/Sub Subscriber** (`roles/pubsub.subscriber`).
+5. **Create a key.** On the service account, Keys → Add key → JSON. Store the file on the agent's host only, readable by the agent alone (`chmod 600`). Never commit it or paste it into `.env`.
+6. **Configure the Chat app.** APIs & Services → Google Chat API → Configuration:
+   - "Build this Chat app as a Google Workspace add-on" is on by default and can't be changed after the first save. kern understands both event formats, but the choice decides which account publishes to the topic (next step).
+   - App name, avatar URL, description.
+   - Functionality: turn on **Join spaces and group conversations** (leave it off for DMs only).
+   - Connection settings: **Cloud Pub/Sub**, topic `projects/my-project/topics/kern-chat`.
+   - Markup syntax: **Markdown** (kern falls back to Chat's classic syntax automatically if Markdown is unavailable).
+   - Visibility: **Make this Chat app available to specific people and groups** and list only the people who should use it.
+7. **Let Chat publish to the topic.** On the topic's Permissions, grant **Pub/Sub Publisher** to the account Chat publishes as:
+   - Add-on apps (the default): the project's Workspace add-ons service agent, `service-<project-number>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com`. It appears on the Configuration page after you save the app.
+   - Classic Chat apps: `chat-api-push@system.gserviceaccount.com`. You can grant this one before saving the app.
+
+   If Chat shows "<app> not responding" and kern logs nothing, this grant is the first thing to check. Grant Publisher to nobody else: anyone who can publish to this topic can forge Chat events, including the sender's identity.
+8. **Admin console** (a Google Workspace admin): Apps → Google Workspace → Google Chat → **Chat apps**, set **Allow users to install Chat apps** to On for the organizational unit the users are in. If your domain restricts Marketplace apps to an allowlist, also add the app under Apps → Google Workspace Marketplace apps → Apps list → Allowlist.
+9. **Configure kern** in `.kern/.env` (or the container environment):
+   ```
+   GOOGLE_CHAT_SUBSCRIPTION=projects/my-project/subscriptions/kern-chat-sub
+   GOOGLE_CHAT_CREDENTIALS=/run/secrets/kern-chat-sa.json
+   GOOGLE_CHAT_ALLOWED_USERS=users/123456789012345678901,alice@example.com
+   ```
+10. Restart the agent, then DM the app from Google Chat (search for it by name under Apps).
+
+Permissions, in short: Chat (as the account from step 7) publishes to the topic; kern's service account subscribes to the subscription and calls the Chat API as the app with the `chat.bot` scope, which needs no IAM role and no admin approval.
+
+### Environment
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `GOOGLE_CHAT_SUBSCRIPTION` | yes | Full subscription name, `projects/<project>/subscriptions/<sub>`. Setting it turns the channel on. |
+| `GOOGLE_CHAT_ALLOWED_USERS` | yes | Comma-separated emails and/or `users/<id>`. If empty, the channel refuses to start. |
+| `GOOGLE_CHAT_CREDENTIALS` | no | Path to the service account key file. Falls back to `GOOGLE_APPLICATION_CREDENTIALS`. |
+| `GOOGLE_CHAT_ALLOWED_SPACES` | no | Comma-separated `spaces/<id>`. If set, the agent answers in these spaces only (DMs are unaffected). |
+| `GOOGLE_CHAT_MAX_EVENT_AGE` | no | Seconds. Older events are dropped (default `900`; `0` processes any age). |
+
+The key is read from the file at startup and never logged. kern warns if the file is readable by group or others. In Docker, mount it read-only and owned by the image's `agent` user, or the agent can't read a `chmod 600` file (`docker run --rm --entrypoint id <image>` shows the uid, 1001 in the current image):
+
+```bash
+docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
+  -e GOOGLE_CHAT_CREDENTIALS=/run/secrets/kern-chat-sa.json ...
+```
+
+### Access
+
+- **Allowlist only.** Only senders in `GOOGLE_CHAT_ALLOWED_USERS` reach the agent, in DMs and spaces alike, including `/` commands. There is no auto-pairing of the first sender and no pairing codes, and Chat users are never written to `.kern/pairing.json` (so they don't appear in `kern({ action: "users" })`). Removing someone from the list revokes them on restart.
+- **Prefer `users/<id>` entries.** IDs are stable; an email can be reassigned. Google doesn't guarantee that Chat events carry the sender's email, so an entry by email only matches when the event includes it. A refused sender is logged as `refused sender=<email or users/id> space=<space> kind=<dm|space>` (never the message body), which is also how to find someone's ID.
+- **Refusals.** A sender who isn't allowlisted gets one reply per space per agent run ("You're not authorized to use this agent. Ask its operator to add you.") and the message is never shown to the agent.
+- **Other apps** (sender type `BOT`) are ignored.
+- **Spaces are visible to everyone in them.** When an allowlisted person mentions the agent in a space, the reply is visible to every member, external guests included. The agent has one session across all chats and channels, so a space reply can draw on something said in a DM. Use `GOOGLE_CHAT_ALLOWED_SPACES` to limit where the agent answers, or leave **Join spaces and group conversations** off for a DM-only app.
+
+### Behavior
+
+- **DMs** deliver every message. **Spaces and group chats** deliver only messages that @mention the app: Google Chat doesn't send apps the rest. This differs from Slack, Matrix and IRC (which see every message) and matches Discord's default. The mention itself is stripped from the text.
+- **Replies** go to the same DM, or the same thread in a named space. Only the final reply is posted (no streamed intermediate text); Chat apps have no typing indicator.
+- **Formatting**: replies are sent as Markdown (`markupSyntax: MARKUP_SYNTAX_MARKDOWN`). If the API rejects that, kern converts to Chat's classic syntax (`*bold*`, `_italic_`, `<url|text>`) for the rest of the run.
+- **Long replies** are split at 4,000 characters on line or word boundaries (code fences are closed and reopened across a split) and posted about one per second, which is Chat's write limit per space. `429` and `5xx` responses are retried with backoff.
+- **Attachments**: files uploaded in Chat are downloaded (up to 50 MB) and passed to the media pipeline. Files shared from Google Drive can't be fetched with app credentials; the agent sees `[attachment: <name> (Drive file, not downloaded)]`.
+- **Added to or removed from a space** is logged; nothing is posted.
+- **Delivery**: each Pub/Sub message is acknowledged only after the reply is posted, and its lease is extended while it waits in the queue and while the turn runs. Duplicates (redeliveries, or the same Chat message published twice) are dropped using the Chat message name, remembered in `.kern/google-chat.json` across restarts. If kern stops mid-turn, the redelivered message gets "I restarted while handling this message, so I didn't finish it. Please send it again." instead of a second run. `/restart` is acknowledged before it runs, so a redelivery can't repeat it. If posting a reply fails with a network error, a timeout, `429` or `5xx`, kern retries for about two and a half minutes (holding the lease) before giving up, logging it and acknowledging the message.
+- **Backlog**: events older than `GOOGLE_CHAT_MAX_EVENT_AGE` (15 minutes by default) are dropped, so an agent that was down for a day doesn't answer old messages.
+- **`message` tool**: `interface: "googlechat"` with an allowlisted email or `users/<id>` (sends to their DM with the app; by email only after they've DMed it once), a `spaces/<id>`, or a `spaces/<id>/threads/<id>`.
+- **Errors**: if a turn fails, a DM gets the error text and a space gets only "Something went wrong while handling that message." (a space can include people who aren't allowlisted). A `401`, `403` or `404` on pull is retried every 5 minutes and `kern status` shows the error; check the subscription name and the Subscriber role. Other errors retry with backoff, and every request has a timeout.
+
+### Limitations
+
+- No outbound files or voice replies; text only from the agent.
+- No dialogs, cards or slash-command registration (Pub/Sub apps are asynchronous).
+- Doesn't see space messages that don't mention it. Reading all space traffic would need the Google Workspace Events API and admin-approved scopes.
+- Display names aren't shown to the agent; it sees the email or `users/<id>`. Record who people are in `USERS.md`.

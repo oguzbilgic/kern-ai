@@ -33,6 +33,7 @@ test("formatStatus formats status output in a yaml code block", () => {
     nostr: null,
     discord: "connected as Vega#0001",
     irc: null,
+    googlechat: null,
     segments: "100 L0, 10 L1",
     plugins: {
       skills: "3 active",
