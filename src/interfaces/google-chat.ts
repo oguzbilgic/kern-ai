@@ -1,0 +1,1090 @@
+import { createHash, randomUUID } from "crypto";
+import { readFile, rename, mkdir, open } from "fs/promises";
+import { dirname } from "path";
+import type { Attachment, Interface, StartOptions } from "./types.js";
+import { loadServiceAccountKey, ServiceAccountTokenSource, type TokenSource } from "./google-auth.js";
+import { log } from "../log.js";
+import { isNoReply, stripAnsi } from "../util.js";
+
+/**
+ * Google Chat interface: receives Chat app events from a Cloud Pub/Sub pull
+ * subscription and replies through the Chat REST API as the app (chat.bot).
+ * Outbound HTTPS only, so it works on hosts with no inbound network access.
+ *
+ * Access is an operator allowlist (GOOGLE_CHAT_ALLOWED_USERS). There is no
+ * auto-pairing and no pairing codes, and `.kern/pairing.json` is never touched.
+ *
+ * Config via env:
+ *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
+ *   GOOGLE_CHAT_ALLOWED_USERS   comma-separated emails and/or users/<id>
+ *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
+ *   GOOGLE_CHAT_ALLOWED_SPACES  optional comma-separated spaces/<id>
+ *   GOOGLE_CHAT_MAX_EVENT_AGE   optional seconds, default 900
+ */
+
+export const SCOPES = [
+  "https://www.googleapis.com/auth/pubsub",
+  "https://www.googleapis.com/auth/chat.bot",
+];
+const PUBSUB_API = "https://pubsub.googleapis.com/v1";
+const CHAT_API = "https://chat.googleapis.com/v1";
+
+/** Chat caps a whole message at 32,000 bytes. 4,000 chars is at most 16,000 bytes of UTF-8. */
+export const CHUNK_LIMIT = 4000;
+export const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB, same as Slack and Matrix
+const DEFAULT_MAX_EVENT_AGE_SEC = 900;
+const ACK_DEADLINE_SEC = 60;
+const DONE_KEYS_KEPT = 2000;
+const REFUSAL_MEMO_MAX = 5000;
+const PULL_TIMEOUT_MS = 120_000;
+const API_TIMEOUT_MS = 30_000;
+const MEDIA_TIMEOUT_MS = 120_000;
+const AUTH_ERROR_RETRY_MS = 5 * 60_000;
+const INFLIGHT_KEYS_KEPT = 200;
+const REPLY_RETRIES = 9; // 151 s of backoff (1+2+4+8+16+30x4), all under the lease
+
+export const REFUSAL_TEXT = "You're not authorized to use this agent. Ask its operator to add you.";
+export const RESTART_TEXT = "I restarted while handling this message, so I didn't finish it. Please send it again.";
+export const SPACE_ERROR_TEXT = "Something went wrong while handling that message.";
+
+// Names from the event end up in request paths and logs, so only the shapes
+// Google actually uses are accepted.
+const SPACE_NAME = /^spaces\/[A-Za-z0-9_-]+$/;
+const THREAD_NAME = /^spaces\/[A-Za-z0-9_-]+\/threads\/[A-Za-z0-9_-]+$/;
+const USER_NAME = /^users\/[A-Za-z0-9_-]+$/;
+const MESSAGE_NAME = /^spaces\/[A-Za-z0-9_-]+\/messages\/[A-Za-z0-9_.-]+$/;
+const EMAIL = /^[^\s@<>()\[\],;:"\\]+@[A-Za-z0-9.-]+$/;
+
+export function isSafeResourceName(name: string): boolean {
+  return /^[A-Za-z0-9_\-=+/.]+$/.test(name) && !name.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+}
+
+/** Text from the event that goes into the agent's message: one line, no brackets, capped. */
+export function cleanLabel(value: string, max = 200): string {
+  return value.replace(/[\u0000-\u001f\u007f\[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+// ---------------------------------------------------------------------------
+// Event normalising: Workspace add-on format and the classic Chat format
+// ---------------------------------------------------------------------------
+
+export interface ChatUser {
+  name: string;
+  email?: string;
+  displayName?: string;
+  type?: string;
+}
+
+export interface ChatSpace {
+  name: string;
+  spaceType?: string;
+  type?: string;
+  singleUserBotDm?: boolean;
+}
+
+export interface ChatAttachmentRef {
+  contentName?: string;
+  contentType?: string;
+  resourceName?: string;
+  isDrive: boolean;
+}
+
+export interface ChatEvent {
+  kind: "message" | "added" | "removed" | "other";
+  eventTime?: string;
+  user?: ChatUser;
+  space?: ChatSpace;
+  message?: {
+    name?: string;
+    text: string;
+    argumentText?: string;
+    threadName?: string;
+    mentionsBot: boolean;
+    isSlashCommand: boolean;
+    attachments: ChatAttachmentRef[];
+  };
+}
+
+function pickUser(u: any): ChatUser | undefined {
+  if (!u || typeof u.name !== "string" || !USER_NAME.test(u.name)) return undefined;
+  return {
+    name: u.name,
+    email: typeof u.email === "string" && EMAIL.test(u.email) ? u.email : undefined,
+    displayName: typeof u.displayName === "string" ? u.displayName : undefined,
+    type: typeof u.type === "string" ? u.type : undefined,
+  };
+}
+
+function pickSpace(s: any): ChatSpace | undefined {
+  if (!s || typeof s.name !== "string" || !SPACE_NAME.test(s.name)) return undefined;
+  return {
+    name: s.name,
+    spaceType: typeof s.spaceType === "string" ? s.spaceType : undefined,
+    type: typeof s.type === "string" ? s.type : undefined,
+    singleUserBotDm: s.singleUserBotDm === true,
+  };
+}
+
+function pickMessage(m: any): ChatEvent["message"] | undefined {
+  if (!m || typeof m !== "object") return undefined;
+  const annotations: any[] = Array.isArray(m.annotations) ? m.annotations : [];
+  const mentionsBot = annotations.some(
+    (a) => a?.type === "USER_MENTION" && a?.userMention?.user?.type === "BOT",
+  );
+  const isSlashCommand = Boolean(m.slashCommand) || annotations.some((a) => a?.type === "SLASH_COMMAND");
+  const rawAttachments: any[] = Array.isArray(m.attachment) ? m.attachment : [];
+  const attachments: ChatAttachmentRef[] = rawAttachments.map((a) => ({
+    contentName: typeof a?.contentName === "string" ? cleanLabel(a.contentName) || undefined : undefined,
+    contentType: typeof a?.contentType === "string" && /^[\w.+-]+\/[\w.+-]+$/.test(a.contentType) ? a.contentType : undefined,
+    resourceName: typeof a?.attachmentDataRef?.resourceName === "string" && isSafeResourceName(a.attachmentDataRef.resourceName)
+      ? a.attachmentDataRef.resourceName
+      : undefined,
+    isDrive: Boolean(a?.driveDataRef) || a?.source === "DRIVE_FILE",
+  }));
+  return {
+    name: typeof m.name === "string" && MESSAGE_NAME.test(m.name) ? m.name : undefined,
+    text: typeof m.text === "string" ? m.text : "",
+    argumentText: typeof m.argumentText === "string" ? m.argumentText : undefined,
+    threadName: typeof m.thread?.name === "string" && THREAD_NAME.test(m.thread.name) ? m.thread.name : undefined,
+    mentionsBot,
+    isSlashCommand,
+    attachments,
+  };
+}
+
+/** Normalise a decoded Pub/Sub payload from either Chat app type into one shape. */
+export function normalizeEvent(raw: any): ChatEvent {
+  if (!raw || typeof raw !== "object") return { kind: "other" };
+
+  // Workspace add-on format: { commonEventObject, chat: { user, space, eventTime, <one payload> } }
+  if (raw.chat && typeof raw.chat === "object") {
+    const chat = raw.chat;
+    const base = { eventTime: chat.eventTime, user: pickUser(chat.user) };
+    if (chat.messagePayload) {
+      const message = pickMessage(chat.messagePayload.message);
+      const space = pickSpace(chat.messagePayload.space) || pickSpace(chat.space) || pickSpace(chat.messagePayload.message?.space);
+      return { kind: "message", ...base, space, message };
+    }
+    if (chat.addedToSpacePayload) {
+      return { kind: "added", ...base, space: pickSpace(chat.addedToSpacePayload.space) || pickSpace(chat.space) };
+    }
+    if (chat.removedFromSpacePayload) {
+      return { kind: "removed", ...base, space: pickSpace(chat.removedFromSpacePayload.space) || pickSpace(chat.space) };
+    }
+    return { kind: "other", ...base, space: pickSpace(chat.space) };
+  }
+
+  // Classic format: { type, eventTime, user, space, message }
+  const base = { eventTime: raw.eventTime, user: pickUser(raw.user), space: pickSpace(raw.space) || pickSpace(raw.message?.space) };
+  switch (raw.type) {
+    case "MESSAGE": return { kind: "message", ...base, message: pickMessage(raw.message) };
+    case "ADDED_TO_SPACE": return { kind: "added", ...base };
+    case "REMOVED_FROM_SPACE": return { kind: "removed", ...base };
+    default: return { kind: "other", ...base };
+  }
+}
+
+export function isDirectMessage(space: ChatSpace): boolean {
+  return space.spaceType === "DIRECT_MESSAGE" || space.type === "DM" || space.singleUserBotDm === true;
+}
+
+/** Named spaces (not DMs, not group chats) are where replies go into the thread. */
+export function isNamedSpace(space: ChatSpace): boolean {
+  if (isDirectMessage(space)) return false;
+  if (space.spaceType) return space.spaceType === "SPACE";
+  return space.type === "ROOM";
+}
+
+// ---------------------------------------------------------------------------
+// Allowlist
+// ---------------------------------------------------------------------------
+
+/** Split a comma- or whitespace-separated env list. */
+export function parseList(value: string | undefined): string[] {
+  if (!value) return [];
+  return value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+/** Emails are matched case-insensitively; `users/<id>` entries exactly. */
+export function normalizeAllowEntry(entry: string): string {
+  return entry.includes("@") && !entry.startsWith("users/") ? entry.toLowerCase() : entry;
+}
+
+export function isAllowed(user: ChatUser, allowed: Set<string>): boolean {
+  if (allowed.has(user.name)) return true;
+  if (user.email && allowed.has(user.email.toLowerCase())) return true;
+  return false;
+}
+
+/** The identity the agent sees in the envelope: email if Chat sent one, else users/<id>. Never displayName. */
+export function senderId(user: ChatUser): string {
+  return user.email ? user.email.toLowerCase() : user.name;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting and splitting
+// ---------------------------------------------------------------------------
+
+/**
+ * Transform only the prose parts of markdown, leaving fenced code blocks and
+ * inline code untouched.
+ */
+function mapOutsideCode(text: string, fn: (prose: string) => string): string {
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts.map((part, i) => (i % 2 === 1 ? part : fn(part))).join("");
+}
+
+/** Markdown mode: Chat renders markdown itself; only strip ANSI and fence language tags. */
+export function formatForGoogleChat(text: string): string {
+  let s = stripAnsi(text);
+  s = s.replace(/```[a-zA-Z0-9_+-]+\n/g, "```\n");
+  return s;
+}
+
+/**
+ * Fallback for apps whose Markdown mode is unavailable: convert to Chat's
+ * classic syntax (*bold*, _italic_, ~strike~, <url|text>).
+ */
+export function mdToGoogleChat(text: string): string {
+  const s = formatForGoogleChat(text);
+  return mapOutsideCode(s, (prose) => {
+    let p = prose;
+    // Headings become bold lines.
+    p = p.replace(/^#{1,6}\s+(.+)$/gm, "\u0000$1\u0000");
+    // Bold: **x** or __x__ → placeholder, so the italic pass can't touch it.
+    p = p.replace(/\*\*(.+?)\*\*/g, "\u0000$1\u0000");
+    p = p.replace(/__(.+?)__/g, "\u0000$1\u0000");
+    // Italic: *x* → _x_ (not list bullets: requires a non-space right after the star).
+    p = p.replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g, "$1_$2_");
+    p = p.replace(/\u0000(.+?)\u0000/g, "*$1*");
+    // Strikethrough.
+    p = p.replace(/~~(.+?)~~/g, "~$1~");
+    // Links.
+    p = p.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, "<$2|$1>");
+    return p;
+  });
+}
+
+/**
+ * Split a reply into chunks of at most `limit` characters: on a newline, then
+ * a space, then a hard cut. A code fence left open by a cut is closed at the
+ * end of the chunk and reopened at the start of the next one.
+ */
+export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] {
+  const FENCE_RESERVE = 8; // room for "\n```" closing and "```\n" reopening
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > 0) {
+    if (remaining.length <= limit) {
+      chunks.push(remaining.trimEnd());
+      break;
+    }
+    const budget = limit - FENCE_RESERVE;
+    let idx = remaining.lastIndexOf("\n", budget);
+    if (idx <= 0 || idx < budget * 0.5) idx = remaining.lastIndexOf(" ", budget);
+    if (idx <= 0 || idx < budget * 0.5) idx = budget;
+    let chunk = remaining.slice(0, idx).trimEnd();
+    remaining = remaining.slice(idx).replace(/^[ \n]+/, "");
+    const fences = (chunk.match(/```/g) || []).length;
+    if (fences % 2 === 1) {
+      chunk += "\n```";
+      remaining = "```\n" + remaining;
+    }
+    chunks.push(chunk);
+  }
+  return chunks.filter((c) => c.trim().length > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Persisted state: dedupe keys and DM routing
+// ---------------------------------------------------------------------------
+
+interface StateData {
+  version: 1;
+  /** Keys handed to the agent whose turn hasn't finished. Survivors at startup mean a crash mid-turn. */
+  inflight: string[];
+  /** Keys fully handled, newest last, capped. */
+  done: string[];
+  /** Sender id (email or users/<id>) → DM space name, for the message tool. */
+  dms: Record<string, string>;
+}
+
+class StateStore {
+  private data: StateData = { version: 1, inflight: [], done: [], dms: {} };
+  private doneSet = new Set<string>();
+  private previousInflight = new Set<string>();
+  private writeChain: Promise<void> = Promise.resolve();
+
+  constructor(private file: string) {}
+
+  async load(): Promise<void> {
+    // The previous good copy is kept as .bak, so a torn write falls back to it.
+    const parsed = (await this.readState(this.file)) ?? (await this.readState(`${this.file}.bak`));
+    this.data = {
+      version: 1,
+      inflight: Array.isArray(parsed?.inflight)
+        ? parsed.inflight.filter((k: any) => typeof k === "string").slice(-INFLIGHT_KEYS_KEPT)
+        : [],
+      done: Array.isArray(parsed?.done) ? parsed.done.filter((k: any) => typeof k === "string") : [],
+      dms: parsed?.dms && typeof parsed.dms === "object"
+        ? Object.fromEntries(Object.entries(parsed.dms).filter((e): e is [string, string] => typeof e[1] === "string" && SPACE_NAME.test(e[1])))
+        : {},
+    };
+    this.doneSet = new Set(this.data.done);
+    this.previousInflight = new Set(this.data.inflight);
+  }
+
+  private async readState(file: string): Promise<any | null> {
+    let raw: string;
+    try {
+      raw = await readFile(file, "utf-8");
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") log.error("googlechat", `cannot read ${file}: ${err?.code || err}`);
+      return null;
+    }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      log.error("googlechat", `${file} is corrupt; ignoring it`);
+      return null;
+    }
+  }
+
+  isDone(key: string): boolean { return this.doneSet.has(key); }
+  wasInflightBeforeRestart(key: string): boolean { return this.previousInflight.has(key); }
+  getDm(sender: string): string | undefined { return this.data.dms[sender]; }
+  isKnownDm(space: string): boolean { return Object.values(this.data.dms).includes(space); }
+
+  async markInflight(key: string): Promise<void> {
+    if (!this.data.inflight.includes(key)) this.data.inflight.push(key);
+    await this.save();
+  }
+
+  async markDone(key: string): Promise<void> {
+    this.data.inflight = this.data.inflight.filter((k) => k !== key);
+    this.previousInflight.delete(key);
+    if (!this.doneSet.has(key)) {
+      this.doneSet.add(key);
+      this.data.done.push(key);
+      if (this.data.done.length > DONE_KEYS_KEPT) {
+        for (const old of this.data.done.splice(0, this.data.done.length - DONE_KEYS_KEPT)) this.doneSet.delete(old);
+      }
+    }
+    await this.save();
+  }
+
+  async setDm(sender: string, space: string): Promise<void> {
+    if (this.data.dms[sender] === space) return;
+    this.data.dms[sender] = space;
+    await this.save();
+  }
+
+  async forgetSpace(space: string): Promise<void> {
+    let changed = false;
+    for (const [sender, s] of Object.entries(this.data.dms)) {
+      if (s === space) { delete this.data.dms[sender]; changed = true; }
+    }
+    if (changed) await this.save();
+  }
+
+  /** Serialised atomic writes: fsynced temp file, previous copy kept as .bak, then rename. */
+  private save(): Promise<void> {
+    const snapshot = JSON.stringify(this.data, null, 2) + "\n";
+    this.writeChain = this.writeChain.then(async () => {
+      await mkdir(dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp`;
+      const handle = await open(tmp, "w", 0o600);
+      try {
+        await handle.writeFile(snapshot);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(this.file, `${this.file}.bak`).catch((err) => {
+        if (err?.code !== "ENOENT") throw err;
+      });
+      await rename(tmp, this.file);
+    }).catch((err) => {
+      log.error("googlechat", `failed to save state: ${err?.message || err}`);
+    });
+    return this.writeChain;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Interface
+// ---------------------------------------------------------------------------
+
+export interface GoogleChatOptions {
+  subscription: string;
+  credentialsPath: string;
+  allowedUsers: string[];
+  allowedSpaces?: string[];
+  maxEventAgeSec?: number;
+  stateFile: string;
+  /** Test seams. */
+  fetchImpl?: typeof fetch;
+  tokenSource?: TokenSource;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  leaseIntervalMs?: number;
+  minWriteIntervalMs?: number;
+  maxFileSize?: number;
+}
+
+interface ReceivedMessage {
+  ackId: string;
+  message?: { data?: string; messageId?: string };
+}
+
+interface InflightEntry {
+  ackIds: string[];
+  acked: boolean;
+  lease?: ReturnType<typeof setInterval>;
+}
+
+interface Target {
+  space: string;
+  thread?: string;
+}
+
+/** 429, 5xx, network errors and timeouts. A retried post is safe: it reuses its requestId. */
+function isTransient(err: any): boolean {
+  if (typeof err?.status === "number") return err.status === 429 || err.status >= 500;
+  return true;
+}
+
+class HttpError extends Error {
+  constructor(message: string, public status: number, public body: string) { super(message); }
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export class GoogleChatInterface implements Interface {
+  private opts: GoogleChatOptions;
+  private fetchImpl: typeof fetch;
+  private tokens: TokenSource | null;
+  private now: () => number;
+  private sleep: (ms: number) => Promise<void>;
+  private allowedUsers: Set<string>;
+  private allowedSpaces: Set<string>;
+  private maxEventAgeMs: number;
+  private leaseIntervalMs: number;
+  private minWriteIntervalMs: number;
+  private maxFileSize: number;
+  private handoffChain = new Map<string, Promise<void>>();
+  private state: StateStore;
+  private onMessage: StartOptions["onMessage"] | null = null;
+
+  private running = false;
+  private abort: AbortController | null = null;
+  private inflight = new Map<string, InflightEntry>();
+  private turns = new Set<Promise<void>>();
+  private refused = new Set<string>();
+  private refusedOrder: string[] = [];
+  private spaceWrite = new Map<string, Promise<void>>();
+  private lastWrite = new Map<string, number>();
+  private useMarkdown = true;
+
+  private _status: "connected" | "disconnected" | "error" = "disconnected";
+  private _statusDetail?: string;
+
+  constructor(opts: GoogleChatOptions) {
+    this.opts = opts;
+    this.fetchImpl = opts.fetchImpl || fetch;
+    this.tokens = opts.tokenSource || null;
+    this.now = opts.now || Date.now;
+    this.sleep = opts.sleep || defaultSleep;
+    this.allowedUsers = new Set(opts.allowedUsers.map(normalizeAllowEntry));
+    this.allowedSpaces = new Set(opts.allowedSpaces || []);
+    this.maxEventAgeMs = (opts.maxEventAgeSec ?? DEFAULT_MAX_EVENT_AGE_SEC) * 1000;
+    this.leaseIntervalMs = opts.leaseIntervalMs ?? 30_000;
+    this.minWriteIntervalMs = opts.minWriteIntervalMs ?? 1100;
+    this.maxFileSize = opts.maxFileSize ?? MAX_FILE_SIZE;
+    this.state = new StateStore(opts.stateFile);
+  }
+
+  get status() { return this._status; }
+  get statusDetail() { return this._statusDetail; }
+
+  async start({ onMessage }: StartOptions): Promise<void> {
+    if (!(await this.init(onMessage))) return;
+    this.running = true;
+    this.pullLoop().catch((err) => {
+      log.error("googlechat", `pull loop crashed: ${err?.message || err}`);
+      this._status = "error";
+      this._statusDetail = String(err?.message || err);
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    this.abort?.abort();
+    for (const entry of this.inflight.values()) if (entry.lease) clearInterval(entry.lease);
+    this._status = "disconnected";
+  }
+
+  /** Validate config, load credentials and state. Returns false (status error) on a config problem. */
+  async init(onMessage: StartOptions["onMessage"]): Promise<boolean> {
+    this.onMessage = onMessage;
+    const fail = (detail: string) => {
+      this._status = "error";
+      this._statusDetail = detail;
+      log.error("googlechat", `not starting: ${detail}`);
+      return false;
+    };
+    if (!/^projects\/[^/]+\/subscriptions\/[^/]+$/.test(this.opts.subscription)) {
+      return fail("GOOGLE_CHAT_SUBSCRIPTION must look like projects/<project>/subscriptions/<subscription>");
+    }
+    if (this.allowedUsers.size === 0) {
+      return fail("GOOGLE_CHAT_ALLOWED_USERS is empty; refusing to start without an allowlist");
+    }
+    if (!this.tokens) {
+      try {
+        const { key, permissionWarning } = await loadServiceAccountKey(this.opts.credentialsPath);
+        if (permissionWarning) log.warn("googlechat", permissionWarning);
+        this.tokens = new ServiceAccountTokenSource(key, SCOPES, this.fetchImpl, this.now);
+      } catch (err: any) {
+        return fail(err?.message || "could not load credentials");
+      }
+    }
+    await this.state.load();
+    log("googlechat", `allowlist: ${this.allowedUsers.size} user(s)${this.allowedSpaces.size ? `, ${this.allowedSpaces.size} space(s)` : ""}`);
+    return true;
+  }
+
+  /** Resolves once every turn started so far has finished. For tests and shutdown. */
+  async idle(): Promise<void> {
+    while (this.turns.size > 0) await Promise.allSettled([...this.turns]);
+  }
+
+  // --- HTTP helpers --------------------------------------------------------
+
+  private async api(method: string, url: string, body?: unknown, signal?: AbortSignal, timeoutMs = API_TIMEOUT_MS): Promise<any> {
+    const token = await this.tokens!.getToken();
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const res = await this.fetchImpl(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new HttpError(`${method} ${url.replace(/\?.*$/, "")} ${res.status}`, res.status, text.slice(0, 300));
+    }
+    return text ? JSON.parse(text) : {};
+  }
+
+  private pubsub(method: "pull" | "acknowledge" | "modifyAckDeadline", body: unknown, signal?: AbortSignal) {
+    const timeoutMs = method === "pull" ? PULL_TIMEOUT_MS : API_TIMEOUT_MS;
+    return this.api("POST", `${PUBSUB_API}/${this.opts.subscription}:${method}`, body, signal, timeoutMs);
+  }
+
+  private async ack(ackIds: string[]): Promise<void> {
+    if (ackIds.length === 0) return;
+    try {
+      await this.pubsub("acknowledge", { ackIds });
+    } catch (err: any) {
+      if (ackIds.length > 1) return this.ack(ackIds.slice(-1));
+      log.warn("googlechat", `ack failed: ${err?.message || err}`);
+    }
+  }
+
+  // --- Pull loop -----------------------------------------------------------
+
+  private async pullLoop(): Promise<void> {
+    let backoff = 1000;
+    const maxBackoff = 60_000;
+    while (this.running) {
+      this.abort = new AbortController();
+      try {
+        const res = await this.pubsub("pull", { maxMessages: 10 }, this.abort.signal);
+        if (this._status !== "connected") log("googlechat", `connected to ${this.opts.subscription}`);
+        this._status = "connected";
+        this._statusDetail = undefined;
+        backoff = 1000;
+        const received: ReceivedMessage[] = Array.isArray(res.receivedMessages) ? res.receivedMessages : [];
+        for (const rm of received) {
+          await this.handleReceived(rm).catch((err) => {
+            log.error("googlechat", `handling event failed: ${err?.message || err}`);
+          });
+        }
+        if (received.length === 0) await this.sleep(500);
+      } catch (err: any) {
+        if (!this.running) break;
+        this._status = "error";
+        this._statusDetail = err?.message || String(err);
+        if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
+          log.error("googlechat", `pull failed, retrying in 5 minutes (check the subscription name and the service account's Pub/Sub Subscriber role): ${this._statusDetail}`);
+          await this.sleep(AUTH_ERROR_RETRY_MS);
+          continue;
+        }
+        const wait = Math.min(backoff * (0.75 + Math.random() * 0.5), maxBackoff);
+        log.warn("googlechat", `pull error, retrying in ${Math.round(wait)}ms: ${this._statusDetail}`);
+        await this.sleep(wait);
+        backoff = Math.min(backoff * 2, maxBackoff);
+      }
+    }
+  }
+
+  /**
+   * Handle one Pub/Sub message. Never awaits the agent's turn: deliverable
+   * messages start a detached turn so the pull loop keeps going (which is what
+   * lets follow-ups be injected into a running turn).
+   */
+  async handleReceived(rm: ReceivedMessage): Promise<void> {
+    const ackId = rm.ackId;
+    let raw: any;
+    try {
+      raw = JSON.parse(Buffer.from(rm.message?.data || "", "base64").toString("utf-8"));
+    } catch {
+      log.warn("googlechat", `ignoring undecodable Pub/Sub message ${rm.message?.messageId || "?"}`);
+      await this.ack([ackId]);
+      return;
+    }
+    const ev = normalizeEvent(raw);
+    const key = ev.message?.name || `pubsub:${rm.message?.messageId || ackId}`;
+
+    // 1. Dedupe. An in-flight duplicate is not acked: its newer ackId joins
+    //    the lease and the final ack, so the original stays unacked until the
+    //    reply is posted.
+    const live = this.inflight.get(key);
+    if (live) {
+      if (live.acked) await this.ack([ackId]);
+      else {
+        live.ackIds.push(ackId);
+        this.pubsub("modifyAckDeadline", { ackIds: [ackId], ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch(() => {});
+      }
+      log.debug("googlechat", `duplicate delivery of in-flight ${key}`);
+      return;
+    }
+    if (this.state.isDone(key)) {
+      log.debug("googlechat", `duplicate delivery of handled ${key}`);
+      await this.ack([ackId]);
+      return;
+    }
+
+    if (ev.kind === "added") {
+      const who = ev.user ? senderId(ev.user) : "unknown";
+      const allowed = ev.user ? isAllowed(ev.user, this.allowedUsers) : false;
+      log("googlechat", `added to ${ev.space?.name || "?"} by ${who}${allowed ? "" : " (not allowlisted)"}`);
+      await this.ack([ackId]);
+      return;
+    }
+    if (ev.kind === "removed") {
+      log("googlechat", `removed from ${ev.space?.name || "?"}`);
+      if (ev.space) await this.state.forgetSpace(ev.space.name);
+      await this.ack([ackId]);
+      return;
+    }
+    if (ev.kind !== "message" || !ev.message || !ev.space || !ev.user) {
+      await this.ack([ackId]);
+      return;
+    }
+
+    const space = ev.space;
+    const user = ev.user;
+    const dm = isDirectMessage(space);
+    const sender = senderId(user);
+    const kind = dm ? "dm" : "space";
+
+    // 2. Stale events (backlog after downtime).
+    const eventMs = ev.eventTime ? Date.parse(ev.eventTime) : NaN;
+    const crashedMidTurn = this.state.wasInflightBeforeRestart(key);
+    if (!crashedMidTurn && this.maxEventAgeMs > 0 && Number.isFinite(eventMs) && this.now() - eventMs > this.maxEventAgeMs) {
+      log("googlechat", `dropped stale event sender=${sender} space=${space.name} age=${Math.round((this.now() - eventMs) / 1000)}s`);
+      await this.state.markDone(key);
+      await this.ack([ackId]);
+      return;
+    }
+
+    // 3. Other apps never instruct the agent (also prevents bot loops).
+    if (user.type === "BOT") {
+      await this.ack([ackId]);
+      return;
+    }
+
+    // 4. Space allowlist (optional). Silent: no reply in a space we weren't cleared for.
+    if (!dm && this.allowedSpaces.size > 0 && !this.allowedSpaces.has(space.name)) {
+      log("googlechat", `ignored message in non-allowlisted space=${space.name} sender=${sender}`);
+      await this.ack([ackId]);
+      return;
+    }
+
+    // 5. Spaces only deliver @mentions (Chat enforces this; checked defensively).
+    if (!dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
+      await this.ack([ackId]);
+      return;
+    }
+
+    const target = this.replyTarget(space, ev.message.threadName);
+
+    // 6. Sender allowlist. Refused messages never reach the agent; the log has no body.
+    if (!isAllowed(user, this.allowedUsers)) {
+      log.warn("googlechat", `refused sender=${sender}${user.email ? ` (${user.name})` : ""} space=${space.name} kind=${kind}`);
+      const memo = JSON.stringify([user.name, space.name]);
+      if (!this.refused.has(memo)) {
+        this.rememberRefusal(memo);
+        this.detach(this.post(target, REFUSAL_TEXT, `refusal:${key}`).catch((err) => {
+          log.warn("googlechat", `refusal notice failed: ${err?.message || err}`);
+        }));
+      }
+      await this.ack([ackId]);
+      return;
+    }
+
+    // 7. Crashed mid-turn last time: say so instead of running the turn again.
+    if (crashedMidTurn) {
+      log.warn("googlechat", `message ${key} was in flight when kern stopped; asking sender=${sender} to resend`);
+      await this.state.markDone(key);
+      await this.ack([ackId]);
+      this.detach(this.post(target, RESTART_TEXT, `restart:${key}`).catch((err) => {
+        log.warn("googlechat", `resend notice failed: ${err?.message || err}`);
+      }));
+      return;
+    }
+
+    let text = (ev.message.argumentText ?? ev.message.text).trim();
+    const placeholders: string[] = [];
+    const downloadable = ev.message.attachments.filter((a) => !a.isDrive && a.resourceName);
+    for (const a of ev.message.attachments) {
+      if (a.isDrive || !a.resourceName) placeholders.push(`[attachment: ${a.contentName || "file"} (Drive file, not downloaded)]`);
+    }
+    if (!text && downloadable.length === 0 && placeholders.length === 0) {
+      if (!dm) text = "(mentioned with no message)";
+      else {
+        await this.ack([ackId]);
+        return;
+      }
+    }
+
+    // Register synchronously, before any await, so a redelivery in the same
+    // batch is recognised as in flight.
+    const entry: InflightEntry = { ackIds: [ackId], acked: false };
+    this.inflight.set(key, entry);
+    this.detach(this.runTurn({ key, entry, ev, space, user, sender, dm, target, text, placeholders, downloadable }));
+  }
+
+  /** Track background work so idle() can wait for it. */
+  private detach(work: Promise<void>): void {
+    const tracked = work
+      .catch((err) => log.error("googlechat", `background task failed: ${err?.message || err}`))
+      .finally(() => { this.turns.delete(tracked); });
+    this.turns.add(tracked);
+  }
+
+  private async runTurn(t: {
+    key: string;
+    entry: InflightEntry;
+    ev: ChatEvent;
+    space: ChatSpace;
+    user: ChatUser;
+    sender: string;
+    dm: boolean;
+    target: Target;
+    text: string;
+    placeholders: string[];
+    downloadable: ChatAttachmentRef[];
+  }): Promise<void> {
+    const { key, entry } = t;
+    const channel = `googlechat:${t.target.thread || t.target.space}`;
+    // Hold the lease from now until the turn settles, including time spent
+    // queued behind other turns. Only the newest ackId is valid after a
+    // redelivery, so that's the one extended.
+    const extend = () => {
+      if (entry.acked || entry.ackIds.length === 0) return;
+      this.pubsub("modifyAckDeadline", { ackIds: entry.ackIds.slice(-1), ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch((err) => {
+        log.warn("googlechat", `lease extension failed for ${key}: ${err?.message || err}`);
+      });
+    };
+    extend();
+    entry.lease = setInterval(extend, this.leaseIntervalMs);
+    entry.lease.unref?.();
+
+    // Messages in one conversation reach the queue in arrival order, even
+    // when an earlier one is still downloading an attachment.
+    const previousHandoff = this.handoffChain.get(channel) ?? Promise.resolve();
+    let releaseHandoff!: () => void;
+    const handoff = previousHandoff.then(() => new Promise<void>((r) => { releaseHandoff = r; }));
+    this.handoffChain.set(channel, handoff);
+    handoff.then(() => {
+      if (this.handoffChain.get(channel) === handoff) this.handoffChain.delete(channel);
+    });
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await previousHandoff;
+      releaseHandoff();
+    };
+
+    try {
+      // Persist before handing off: a crash from here on is detected on redelivery.
+      await this.state.markInflight(key);
+      if (t.dm) await this.state.setDm(t.sender, t.space.name);
+
+      // /restart runs outside the queue and kills the process; ack first so a
+      // redelivery can never repeat it. Other text keeps ack-after-reply.
+      if (/^[/!]restart$/.test(t.text.trim())) {
+        await this.ack(entry.ackIds);
+        entry.acked = true;
+      }
+
+      const attachments: Attachment[] = [];
+      const notes = [...t.placeholders];
+      for (const ref of t.downloadable) {
+        const att = await this.downloadAttachment(ref).catch((err) => {
+          log.warn("googlechat", `attachment download failed: ${err?.message || err}`);
+          return null;
+        });
+        if (att) attachments.push(att);
+        else notes.push(`[attachment: ${ref.contentName || "file"} (not downloaded)]`);
+      }
+      const text = [t.text, ...notes].filter(Boolean).join("\n");
+
+      log("googlechat", `message from ${t.sender} in ${t.space.name}${attachments.length ? ` +${attachments.length} file(s)` : ""}`);
+
+      await previousHandoff;
+      let reply: string;
+      try {
+        // onMessage enqueues synchronously, so releasing right after the call
+        // keeps the next message in this conversation behind this one.
+        const pending = this.onMessage!(
+          {
+            text,
+            userId: t.sender,
+            chatId: t.target.thread || t.target.space,
+            interface: "googlechat",
+            channel,
+            attachments: attachments.length ? attachments : undefined,
+          },
+          () => {},
+        );
+        await release();
+        reply = await pending;
+      } catch (err: any) {
+        const reason = String(err?.message || err || "Error processing message.");
+        log.error("googlechat", `turn failed in ${t.space.name}: ${reason}`);
+        // Error details only go to DMs; a space may include people who aren't allowlisted.
+        const notice = t.dm ? `⚠️ ${reason.slice(0, 300)}` : SPACE_ERROR_TEXT;
+        await this.post(t.target, notice, key, REPLY_RETRIES).catch(() => {});
+        return;
+      }
+      if (!isNoReply(reply)) {
+        await this.post(t.target, reply, key, REPLY_RETRIES).catch((err) => {
+          log.error("googlechat", `reply lost in ${t.space.name} after retries: ${err?.message || err}`);
+        });
+      }
+    } finally {
+      await release();
+      if (entry.lease) clearInterval(entry.lease);
+      await this.state.markDone(key);
+      if (!entry.acked) {
+        entry.acked = true;
+        await this.ack(entry.ackIds);
+      }
+      this.inflight.delete(key);
+    }
+  }
+
+  // --- Targets -------------------------------------------------------------
+
+  /** Threads are used only in named spaces; DMs and group chats reply to the space. */
+  private replyTarget(space: ChatSpace, threadName?: string): Target {
+    if (isNamedSpace(space) && threadName && threadName.startsWith(`${space.name}/threads/`)) {
+      return { space: space.name, thread: threadName };
+    }
+    return { space: space.name };
+  }
+
+  private rememberRefusal(memo: string) {
+    this.refused.add(memo);
+    this.refusedOrder.push(memo);
+    if (this.refusedOrder.length > REFUSAL_MEMO_MAX) {
+      for (const old of this.refusedOrder.splice(0, 1000)) this.refused.delete(old);
+    }
+  }
+
+  // --- Sending -------------------------------------------------------------
+
+  /**
+   * Post text to a space or thread, split into chunks, at most one write per
+   * space per `minWriteIntervalMs` (Chat allows 1 write/second per space).
+   */
+  private post(target: Target, text: string, requestKey: string = randomUUID(), retries = 3): Promise<void> {
+    const prev = this.spaceWrite.get(target.space) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => this.postChunks(target, text, requestKey, retries));
+    const settled = run.catch(() => {});
+    this.spaceWrite.set(target.space, settled);
+    settled.then(() => {
+      if (this.spaceWrite.get(target.space) === settled) this.spaceWrite.delete(target.space);
+      if (this.lastWrite.size > 500) {
+        for (const [space, at] of this.lastWrite) if (this.now() - at > 60_000) this.lastWrite.delete(space);
+      }
+    });
+    return run;
+  }
+
+  private async postChunks(target: Target, text: string, requestKey: string, retries: number): Promise<void> {
+    const chunks = chunkForGoogleChat(formatForGoogleChat(text));
+    for (let i = 0; i < chunks.length; i++) {
+      const last = this.lastWrite.get(target.space) || 0;
+      const wait = last + this.minWriteIntervalMs - this.now();
+      if (wait > 0) await this.sleep(wait);
+      // Same requestId on a retry, so Chat returns the first message instead of posting twice.
+      const requestId = createHash("sha256").update(`${requestKey}#${i}`).digest("hex").slice(0, 32);
+      await this.createMessage(target, chunks[i], requestId, retries);
+      this.lastWrite.set(target.space, this.now());
+    }
+  }
+
+  private async createMessage(target: Target, chunk: string, requestId: string, retries: number): Promise<void> {
+    const params = new URLSearchParams();
+    if (target.thread) params.set("messageReplyOption", "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD");
+    params.set("requestId", requestId);
+    const query = params.toString();
+    const url = `${CHAT_API}/${target.space}/messages${query ? `?${query}` : ""}`;
+    let attempt = 0;
+    for (;;) {
+      const body: Record<string, unknown> = this.useMarkdown
+        ? { text: chunk, markupSyntax: "MARKUP_SYNTAX_MARKDOWN" }
+        : { text: mdToGoogleChat(chunk) };
+      if (target.thread) body.thread = { name: target.thread };
+      try {
+        await this.api("POST", url, body);
+        return;
+      } catch (err: any) {
+        if (err instanceof HttpError && err.status === 400 && this.useMarkdown && /markup/i.test(err.body)) {
+          log.warn("googlechat", "Markdown markup rejected; falling back to Chat text formatting");
+          this.useMarkdown = false;
+          continue;
+        }
+        if (!isTransient(err) || attempt >= retries) throw err;
+        await this.sleep(Math.min(1000 * 2 ** attempt, 30_000));
+        attempt++;
+      }
+    }
+  }
+
+  /**
+   * Outbound send used by announce() and the message tool. `target` may be a
+   * thread (`spaces/X/threads/Y`), a space (`spaces/X`), or an allowlisted
+   * user (email or `users/<id>`) who has DMed the agent, or by ID.
+   */
+  async sendToUser(target: string, text: string): Promise<boolean> {
+    try {
+      const resolved = await this.resolveTarget(target);
+      if (!resolved) {
+        log.warn("googlechat", `cannot resolve send target ${target}`);
+        return false;
+      }
+      await this.post(resolved, text);
+      return true;
+    } catch (err: any) {
+      log.warn("googlechat", `send failed: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  private async resolveTarget(target: string): Promise<Target | null> {
+    const thread = THREAD_NAME.test(target);
+    const space = thread ? target.slice(0, target.indexOf("/threads/")) : SPACE_NAME.test(target) ? target : null;
+    if (target.startsWith("spaces/") && !space) {
+      log.warn("googlechat", "not sending to a malformed space or thread name");
+      return null;
+    }
+    if (space) {
+      if (this.allowedSpaces.size > 0 && !this.allowedSpaces.has(space) && !this.state.isKnownDm(space)) {
+        log.warn("googlechat", `not sending to non-allowlisted space ${space}`);
+        return null;
+      }
+      return thread ? { space, thread: target } : { space };
+    }
+    const who = normalizeAllowEntry(target);
+    if (!this.allowedUsers.has(who)) {
+      log.warn("googlechat", `not sending to non-allowlisted user ${who}`);
+      return null;
+    }
+    const known = this.state.getDm(who);
+    if (known) return { space: known };
+    if (who.startsWith("users/")) {
+      try {
+        const dm = await this.api("GET", `${CHAT_API}/spaces:findDirectMessage?name=${encodeURIComponent(who)}`);
+        if (typeof dm?.name === "string" && SPACE_NAME.test(dm.name)) {
+          await this.state.setDm(who, dm.name);
+          return { space: dm.name };
+        }
+      } catch (err: any) {
+        log.warn("googlechat", `findDirectMessage failed for ${who}: ${err?.message || err}`);
+      }
+    }
+    return null;
+  }
+
+  // --- Attachments ---------------------------------------------------------
+
+  /** Download an uploaded attachment, enforcing the size cap while streaming. */
+  private async downloadAttachment(ref: ChatAttachmentRef): Promise<Attachment | null> {
+    const token = await this.tokens!.getToken();
+    const path = ref.resourceName!.split("/").map(encodeURIComponent).join("/");
+    const res = await this.fetchImpl(`${CHAT_API}/media/${path}?alt=media`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`media download ${res.status}`);
+    const declared = Number(res.headers.get("content-length") || 0);
+    if (declared > this.maxFileSize) {
+      log.warn("googlechat", `file too large (${(declared / 1024 / 1024).toFixed(1)}MB), skipping: ${ref.contentName || "file"}`);
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const parts: Buffer[] = [];
+    let size = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > this.maxFileSize) {
+          await reader.cancel().catch(() => {});
+          log.warn("googlechat", `file too large (over ${Math.round(this.maxFileSize / 1024 / 1024)}MB), skipping: ${ref.contentName || "file"}`);
+          return null;
+        }
+        parts.push(Buffer.from(value));
+      }
+    }
+    const data = Buffer.concat(parts);
+    const mime = ref.contentType || res.headers.get("content-type") || "application/octet-stream";
+    return {
+      type: mimeToType(mime),
+      data,
+      mimeType: mime,
+      filename: ref.contentName,
+      size: data.length,
+    };
+  }
+}
+
+function mimeToType(mime: string): Attachment["type"] {
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  return "document";
+}
+
+/** Parse GOOGLE_CHAT_MAX_EVENT_AGE; invalid or missing → default. 0 disables the cutoff. */
+export function parseMaxEventAge(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return DEFAULT_MAX_EVENT_AGE_SEC;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MAX_EVENT_AGE_SEC;
+}
+
+/** Key file path: GOOGLE_CHAT_CREDENTIALS, else GOOGLE_APPLICATION_CREDENTIALS. */
+export function resolveCredentialsPath(env: Record<string, string | undefined>): string {
+  return env.GOOGLE_CHAT_CREDENTIALS || env.GOOGLE_APPLICATION_CREDENTIALS || "";
+}

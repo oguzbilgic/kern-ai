@@ -2,7 +2,7 @@
 
 Coworker agents that live in your chat.
 
-kern runs an agent as a long-lived process with one persistent memory, reachable on Slack, Matrix, Telegram, Discord, IRC, and Nostr. Give it a job title, a container, and a bot account. It remembers what happened months ago, runs long jobs in the background, delegates research to sub-agents, and reports back in the channel where the work was asked for.
+kern runs an agent as a long-lived process with one persistent memory, reachable on Slack, Matrix, Telegram, Discord, Google Chat, IRC, and Nostr. Give it a job title, a container, and a bot account. It remembers what happened months ago, runs long jobs in the background, delegates research to sub-agents, and reports back in the channel where the work was asked for.
 
 No dashboards to host, no ports to expose. A fleet is a set of containers, each one a coworker in your workspace.
 
@@ -10,7 +10,7 @@ No dashboards to host, no ports to expose. A fleet is a set of containers, each 
 
 ## Why kern
 
-- **One brain, every channel** — Slack, Matrix, Telegram, Discord, IRC, Nostr, and the terminal all feed one session. The agent knows who is talking, which room it is in, and what was said 10,000 messages ago.
+- **One brain, every channel** — Slack, Matrix, Telegram, Discord, Google Chat, IRC, Nostr, and the terminal all feed one session. The agent knows who is talking, which room it is in, and what was said 10,000 messages ago.
 - **Memory like a coworker** — conversations are segmented by topic, summarized into a hierarchy, and compressed into context. Semantic recall over everything. Notes and knowledge files live in a git repo the agent maintains. It gets better the longer it runs.
 - **Does the work** — shell, files, web, PDFs, images, audio. Long commands run as background jobs and the agent keeps talking. Sub-agents fan out research in parallel. Skills and MCP servers extend what it can do.
 - **Reports back where it was asked** — a background job started from `#builds` finishes in `#builds`. A sub-agent spawned from a Telegram DM answers in that DM. No polling, no lost results.
@@ -134,6 +134,7 @@ Offline health and repair scripts (`recall-health`, `segment-health`, `segment-p
 | **Matrix** | `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN` |
 | **Telegram** | `TELEGRAM_BOT_TOKEN` |
 | **Discord** | `DISCORD_TOKEN` |
+| **Google Chat** | `GOOGLE_CHAT_SUBSCRIPTION`, `GOOGLE_CHAT_ALLOWED_USERS`, key file via `GOOGLE_CHAT_CREDENTIALS` (Pub/Sub pull, no public URL) |
 | **IRC** | `IRC_URL` (`ircs://nick:pass@host:6697/#channel`) |
 | **Nostr** | `NOSTR_NSEC` — DM the agent's npub from any Nostr client |
 | **Terminal** | `kern tui` |
@@ -145,6 +146,7 @@ Slack ────────┐
 Matrix ───────┤
 Telegram ─────┤── one session
 Discord ──────┤
+Google Chat ──┤
 IRC ──────────┤
 Nostr ────────┘
 ```

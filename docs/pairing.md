@@ -4,6 +4,8 @@ kern uses a code-based pairing system for Telegram, Slack, and Matrix. For Teleg
 
 The first user to message the bot on Telegram, Slack, or Matrix is automatically paired as the operator.
 
+Google Chat doesn't use pairing. Access there is an operator allowlist (`GOOGLE_CHAT_ALLOWED_USERS`): nobody is auto-paired, no codes are issued, and Chat users are never written to `.kern/pairing.json`, so they don't appear in `kern({ action: "users" })`. See [interfaces](interfaces.md#google-chat).
+
 ## Flow
 
 1. Unknown user messages the bot (Telegram DM, Slack DM, or any Matrix room)

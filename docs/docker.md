@@ -33,6 +33,8 @@ docker run -d --restart=unless-stopped \
 
 *(Note: during initial scaffold, provider keys and all configured interface credentials — Telegram, Slack, Matrix, Discord, Nostr, IRC — are automatically saved to `workspace/.kern/.env`).*
 
+*Google Chat is not part of the scaffold: set its `GOOGLE_CHAT_*` variables in the container environment or `.kern/.env`, and mount the service account key file read-only (see [interfaces](interfaces.md#google-chat)).*
+
 ## Environment variables
 
 | Variable | Required | Default |
