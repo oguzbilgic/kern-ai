@@ -1,10 +1,8 @@
 # User Pairing
 
-kern uses a code-based pairing system for Telegram, Slack, and Matrix. For Telegram and Slack, pairing applies to DMs only (group rooms are open). For Matrix, pairing is enforced in every room (DMs and group rooms) — an unpaired sender in a shared room will receive a pairing code in that room. TUI and web users connect directly — no pairing needed.
+kern uses a code-based pairing system for Telegram, Slack, Discord, Matrix, Nostr, IRC, and Google Chat. For Telegram, Slack, Discord, Nostr, IRC, and Google Chat, pairing applies to DMs only (group rooms, spaces, and channels are open). For Matrix, pairing is enforced in every room (DMs and group rooms) — an unpaired sender in a shared room will receive a pairing code in that room. TUI and web users connect directly — no pairing needed.
 
-The first user to message the bot on Telegram, Slack, or Matrix is automatically paired as the operator.
-
-Google Chat doesn't use pairing. Access there is an operator allowlist (`GOOGLE_CHAT_ALLOWED_USERS`): nobody is auto-paired, no codes are issued, and Chat users are never written to `.kern/pairing.json`, so they don't appear in `kern({ action: "users" })`. See [interfaces](interfaces.md#google-chat).
+The first user to message the bot on a pairing-gated channel is automatically paired as the operator.
 
 ## Flow
 

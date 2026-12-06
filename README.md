@@ -134,7 +134,7 @@ Offline health and repair scripts (`recall-health`, `segment-health`, `segment-p
 | **Matrix** | `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN` |
 | **Telegram** | `TELEGRAM_BOT_TOKEN` |
 | **Discord** | `DISCORD_TOKEN` |
-| **Google Chat** | `GOOGLE_CHAT_SUBSCRIPTION`, `GOOGLE_CHAT_ALLOWED_USERS`, key file via `GOOGLE_CHAT_CREDENTIALS` (Pub/Sub pull, no public URL) |
+| **Google Chat** | `GOOGLE_CHAT_SUBSCRIPTION`, key file via `GOOGLE_CHAT_CREDENTIALS` (Pub/Sub pull, no public URL) |
 | **IRC** | `IRC_URL` (`ircs://nick:pass@host:6697/#channel`) |
 | **Nostr** | `NOSTR_NSEC` — DM the agent's npub from any Nostr client |
 | **Terminal** | `kern tui` |

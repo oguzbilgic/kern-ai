@@ -16,7 +16,7 @@ export const messageTool = tool({
     userId: z
       .string()
       .describe(
-        "The recipient identifier: user ID (from USERS.md or pairing data), username/handle, or a specific channel/room ID (e.g. #channel, !roomId:server, or for Google Chat an allowlisted email, users/<id>, or spaces/<id>)",
+        "The recipient identifier: user ID (from USERS.md or pairing data), username/handle, or a specific channel/room ID (e.g. #channel, !roomId:server, or for Google Chat: users/<id>, spaces/<id>, spaces/<id>/threads/<id>)",
       ),
     interface: z.string().describe("The interface to send on: telegram, slack, matrix, discord, nostr, irc, googlechat, hub."),
     text: z.string().describe("The message text to send"),

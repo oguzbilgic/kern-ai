@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import { readFile, rename, mkdir, open } from "fs/promises";
 import { dirname } from "path";
 import type { Attachment, Interface, StartOptions } from "./types.js";
+import type { PairingManager } from "../pairing.js";
 import { loadServiceAccountKey, ServiceAccountTokenSource, type TokenSource } from "./google-auth.js";
 import { log } from "../log.js";
 import { isNoReply, stripAnsi } from "../util.js";
@@ -11,14 +12,12 @@ import { isNoReply, stripAnsi } from "../util.js";
  * subscription and replies through the Chat REST API as the app (chat.bot).
  * Outbound HTTPS only, so it works on hosts with no inbound network access.
  *
- * Access is an operator allowlist (GOOGLE_CHAT_ALLOWED_USERS). There is no
- * auto-pairing and no pairing codes, and `.kern/pairing.json` is never touched.
+ * Access uses kern's standard PairingManager: DMs auto-pair the first user
+ * overall or issue a KERN-XXXX pairing code; spaces stay open on @mention.
  *
  * Config via env:
  *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
- *   GOOGLE_CHAT_ALLOWED_USERS   comma-separated emails and/or users/<id>
  *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
- *   GOOGLE_CHAT_ALLOWED_SPACES  optional comma-separated spaces/<id>
  *   GOOGLE_CHAT_MAX_EVENT_AGE   optional seconds, default 900
  */
 
@@ -35,15 +34,12 @@ export const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB, same as Slack and Matrix
 const DEFAULT_MAX_EVENT_AGE_SEC = 900;
 const ACK_DEADLINE_SEC = 60;
 const DONE_KEYS_KEPT = 2000;
-const REFUSAL_MEMO_MAX = 5000;
 const PULL_TIMEOUT_MS = 120_000;
 const API_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 120_000;
 const AUTH_ERROR_RETRY_MS = 5 * 60_000;
-const INFLIGHT_KEYS_KEPT = 200;
 const REPLY_RETRIES = 9; // 151 s of backoff (1+2+4+8+16+30x4), all under the lease
 
-export const REFUSAL_TEXT = "You're not authorized to use this agent. Ask its operator to add you.";
 export const RESTART_TEXT = "I restarted while handling this message, so I didn't finish it. Please send it again.";
 export const SPACE_ERROR_TEXT = "Something went wrong while handling that message.";
 
@@ -195,30 +191,9 @@ export function isNamedSpace(space: ChatSpace): boolean {
   return space.type === "ROOM";
 }
 
-// ---------------------------------------------------------------------------
-// Allowlist
-// ---------------------------------------------------------------------------
-
-/** Split a comma- or whitespace-separated env list. */
-export function parseList(value: string | undefined): string[] {
-  if (!value) return [];
-  return value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-}
-
-/** Emails are matched case-insensitively; `users/<id>` entries exactly. */
-export function normalizeAllowEntry(entry: string): string {
-  return entry.includes("@") && !entry.startsWith("users/") ? entry.toLowerCase() : entry;
-}
-
-export function isAllowed(user: ChatUser, allowed: Set<string>): boolean {
-  if (allowed.has(user.name)) return true;
-  if (user.email && allowed.has(user.email.toLowerCase())) return true;
-  return false;
-}
-
-/** The identity the agent sees in the envelope: email if Chat sent one, else users/<id>. Never displayName. */
+/** The identity the agent sees in the envelope: users/<id> (stable across email renames). Never displayName. */
 export function senderId(user: ChatUser): string {
-  return user.email ? user.email.toLowerCase() : user.name;
+  return user.name;
 }
 
 // ---------------------------------------------------------------------------
@@ -284,7 +259,9 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
     if (idx <= 0 || idx < budget * 0.5) idx = remaining.lastIndexOf(" ", budget);
     if (idx <= 0 || idx < budget * 0.5) idx = budget;
     let chunk = remaining.slice(0, idx).trimEnd();
-    remaining = remaining.slice(idx).replace(/^[ \n]+/, "");
+    // Remove only the single newline separating the chunks so leading indentation
+    // on the next line (e.g. Python/YAML inside a code block) is preserved.
+    remaining = remaining.slice(idx).replace(/^\n/, "");
     const fences = (chunk.match(/```/g) || []).length;
     if (fences % 2 === 1) {
       chunk += "\n```";
@@ -323,7 +300,7 @@ class StateStore {
     this.data = {
       version: 1,
       inflight: Array.isArray(parsed?.inflight)
-        ? parsed.inflight.filter((k: any) => typeof k === "string").slice(-INFLIGHT_KEYS_KEPT)
+        ? parsed.inflight.filter((k: any) => typeof k === "string")
         : [],
       done: Array.isArray(parsed?.done) ? parsed.done.filter((k: any) => typeof k === "string") : [],
       dms: parsed?.dms && typeof parsed.dms === "object"
@@ -390,7 +367,7 @@ class StateStore {
   /** Serialised atomic writes: fsynced temp file, previous copy kept as .bak, then rename. */
   private save(): Promise<void> {
     const snapshot = JSON.stringify(this.data, null, 2) + "\n";
-    this.writeChain = this.writeChain.then(async () => {
+    const next = this.writeChain.then(async () => {
       await mkdir(dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp`;
       const handle = await open(tmp, "w", 0o600);
@@ -404,10 +381,13 @@ class StateStore {
         if (err?.code !== "ENOENT") throw err;
       });
       await rename(tmp, this.file);
-    }).catch((err) => {
+    });
+    // Keep the chain alive even if this write fails so future saves still run,
+    // while returning `next` so callers know if persistence failed.
+    this.writeChain = next.catch((err) => {
       log.error("googlechat", `failed to save state: ${err?.message || err}`);
     });
-    return this.writeChain;
+    return next;
   }
 }
 
@@ -418,8 +398,7 @@ class StateStore {
 export interface GoogleChatOptions {
   subscription: string;
   credentialsPath: string;
-  allowedUsers: string[];
-  allowedSpaces?: string[];
+  pairing?: PairingManager | null;
   maxEventAgeSec?: number;
   stateFile: string;
   /** Test seams. */
@@ -464,10 +443,9 @@ export class GoogleChatInterface implements Interface {
   private opts: GoogleChatOptions;
   private fetchImpl: typeof fetch;
   private tokens: TokenSource | null;
+  private pairing: PairingManager | null;
   private now: () => number;
   private sleep: (ms: number) => Promise<void>;
-  private allowedUsers: Set<string>;
-  private allowedSpaces: Set<string>;
   private maxEventAgeMs: number;
   private leaseIntervalMs: number;
   private minWriteIntervalMs: number;
@@ -480,8 +458,6 @@ export class GoogleChatInterface implements Interface {
   private abort: AbortController | null = null;
   private inflight = new Map<string, InflightEntry>();
   private turns = new Set<Promise<void>>();
-  private refused = new Set<string>();
-  private refusedOrder: string[] = [];
   private spaceWrite = new Map<string, Promise<void>>();
   private lastWrite = new Map<string, number>();
   private useMarkdown = true;
@@ -493,10 +469,9 @@ export class GoogleChatInterface implements Interface {
     this.opts = opts;
     this.fetchImpl = opts.fetchImpl || fetch;
     this.tokens = opts.tokenSource || null;
+    this.pairing = opts.pairing ?? null;
     this.now = opts.now || Date.now;
     this.sleep = opts.sleep || defaultSleep;
-    this.allowedUsers = new Set(opts.allowedUsers.map(normalizeAllowEntry));
-    this.allowedSpaces = new Set(opts.allowedSpaces || []);
     this.maxEventAgeMs = (opts.maxEventAgeSec ?? DEFAULT_MAX_EVENT_AGE_SEC) * 1000;
     this.leaseIntervalMs = opts.leaseIntervalMs ?? 30_000;
     this.minWriteIntervalMs = opts.minWriteIntervalMs ?? 1100;
@@ -536,9 +511,6 @@ export class GoogleChatInterface implements Interface {
     if (!/^projects\/[^/]+\/subscriptions\/[^/]+$/.test(this.opts.subscription)) {
       return fail("GOOGLE_CHAT_SUBSCRIPTION must look like projects/<project>/subscriptions/<subscription>");
     }
-    if (this.allowedUsers.size === 0) {
-      return fail("GOOGLE_CHAT_ALLOWED_USERS is empty; refusing to start without an allowlist");
-    }
     if (!this.tokens) {
       try {
         const { key, permissionWarning } = await loadServiceAccountKey(this.opts.credentialsPath);
@@ -549,7 +521,6 @@ export class GoogleChatInterface implements Interface {
       }
     }
     await this.state.load();
-    log("googlechat", `allowlist: ${this.allowedUsers.size} user(s)${this.allowedSpaces.size ? `, ${this.allowedSpaces.size} space(s)` : ""}`);
     return true;
   }
 
@@ -670,8 +641,7 @@ export class GoogleChatInterface implements Interface {
 
     if (ev.kind === "added") {
       const who = ev.user ? senderId(ev.user) : "unknown";
-      const allowed = ev.user ? isAllowed(ev.user, this.allowedUsers) : false;
-      log("googlechat", `added to ${ev.space?.name || "?"} by ${who}${allowed ? "" : " (not allowlisted)"}`);
+      log("googlechat", `added to ${ev.space?.name || "?"} by ${who}`);
       await this.ack([ackId]);
       return;
     }
@@ -690,14 +660,13 @@ export class GoogleChatInterface implements Interface {
     const user = ev.user;
     const dm = isDirectMessage(space);
     const sender = senderId(user);
-    const kind = dm ? "dm" : "space";
 
     // 2. Stale events (backlog after downtime).
     const eventMs = ev.eventTime ? Date.parse(ev.eventTime) : NaN;
     const crashedMidTurn = this.state.wasInflightBeforeRestart(key);
     if (!crashedMidTurn && this.maxEventAgeMs > 0 && Number.isFinite(eventMs) && this.now() - eventMs > this.maxEventAgeMs) {
       log("googlechat", `dropped stale event sender=${sender} space=${space.name} age=${Math.round((this.now() - eventMs) / 1000)}s`);
-      await this.state.markDone(key);
+      await this.state.markDone(key).catch(() => {});
       await this.ack([ackId]);
       return;
     }
@@ -708,14 +677,7 @@ export class GoogleChatInterface implements Interface {
       return;
     }
 
-    // 4. Space allowlist (optional). Silent: no reply in a space we weren't cleared for.
-    if (!dm && this.allowedSpaces.size > 0 && !this.allowedSpaces.has(space.name)) {
-      log("googlechat", `ignored message in non-allowlisted space=${space.name} sender=${sender}`);
-      await this.ack([ackId]);
-      return;
-    }
-
-    // 5. Spaces only deliver @mentions (Chat enforces this; checked defensively).
+    // 4. Spaces only deliver @mentions (Chat enforces this; checked defensively).
     if (!dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
       await this.ack([ackId]);
       return;
@@ -723,28 +685,32 @@ export class GoogleChatInterface implements Interface {
 
     const target = this.replyTarget(space, ev.message.threadName);
 
-    // 6. Sender allowlist. Refused messages never reach the agent; the log has no body.
-    if (!isAllowed(user, this.allowedUsers)) {
-      log.warn("googlechat", `refused sender=${sender}${user.email ? ` (${user.name})` : ""} space=${space.name} kind=${kind}`);
-      const memo = JSON.stringify([user.name, space.name]);
-      if (!this.refused.has(memo)) {
-        this.rememberRefusal(memo);
-        this.detach(this.post(target, REFUSAL_TEXT, `refusal:${key}`).catch((err) => {
-          log.warn("googlechat", `refusal notice failed: ${err?.message || err}`);
+    // 5. Pairing for DMs (spaces stay open on @mention, matching Telegram/Slack/Discord).
+    if (dm && this.pairing && !this.pairing.isPaired(sender)) {
+      if (!this.pairing.hasAnyPairedUsers()) {
+        await this.pairing.autoPairFirst(sender, "googlechat", space.name);
+      } else {
+        const code = await this.pairing.getOrCreateCode(sender, "googlechat", `googlechat:${space.name}`);
+        log("googlechat", `pairing code issued for sender=${sender} space=${space.name}`);
+        this.detach(this.post(
+          target,
+          `You're not paired with this agent.\n\nYour pairing code: **${code}**\n\nShare this code with the agent's operator to get access.`,
+          `pairing:${key}`,
+        ).catch((err) => {
+          log.warn("googlechat", `pairing notice failed: ${err?.message || err}`);
         }));
+        await this.ack([ackId]);
+        return;
       }
-      await this.ack([ackId]);
-      return;
     }
 
-    // 7. Crashed mid-turn last time: say so instead of running the turn again.
+    // 6. Crashed mid-turn last time: say so instead of running the turn again.
+    //    Keep under the in-flight + lease lifecycle until the notice settles.
     if (crashedMidTurn) {
       log.warn("googlechat", `message ${key} was in flight when kern stopped; asking sender=${sender} to resend`);
-      await this.state.markDone(key);
-      await this.ack([ackId]);
-      this.detach(this.post(target, RESTART_TEXT, `restart:${key}`).catch((err) => {
-        log.warn("googlechat", `resend notice failed: ${err?.message || err}`);
-      }));
+      const entry: InflightEntry = { ackIds: [ackId], acked: false };
+      this.inflight.set(key, entry);
+      this.detach(this.runCrashNotice(key, entry, target));
       return;
     }
 
@@ -777,6 +743,35 @@ export class GoogleChatInterface implements Interface {
     this.turns.add(tracked);
   }
 
+  private startLease(key: string, entry: InflightEntry): void {
+    const extend = () => {
+      if (entry.acked || entry.ackIds.length === 0) return;
+      this.pubsub("modifyAckDeadline", { ackIds: entry.ackIds.slice(-1), ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch((err) => {
+        log.warn("googlechat", `lease extension failed for ${key}: ${err?.message || err}`);
+      });
+    };
+    extend();
+    entry.lease = setInterval(extend, this.leaseIntervalMs);
+    entry.lease.unref?.();
+  }
+
+  private async runCrashNotice(key: string, entry: InflightEntry, target: Target): Promise<void> {
+    this.startLease(key, entry);
+    try {
+      await this.post(target, RESTART_TEXT, `restart:${key}`, REPLY_RETRIES).catch((err) => {
+        log.warn("googlechat", `resend notice failed: ${err?.message || err}`);
+      });
+    } finally {
+      if (entry.lease) clearInterval(entry.lease);
+      await this.state.markDone(key).catch(() => {});
+      if (!entry.acked) {
+        entry.acked = true;
+        await this.ack(entry.ackIds);
+      }
+      this.inflight.delete(key);
+    }
+  }
+
   private async runTurn(t: {
     key: string;
     entry: InflightEntry;
@@ -795,15 +790,7 @@ export class GoogleChatInterface implements Interface {
     // Hold the lease from now until the turn settles, including time spent
     // queued behind other turns. Only the newest ackId is valid after a
     // redelivery, so that's the one extended.
-    const extend = () => {
-      if (entry.acked || entry.ackIds.length === 0) return;
-      this.pubsub("modifyAckDeadline", { ackIds: entry.ackIds.slice(-1), ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch((err) => {
-        log.warn("googlechat", `lease extension failed for ${key}: ${err?.message || err}`);
-      });
-    };
-    extend();
-    entry.lease = setInterval(extend, this.leaseIntervalMs);
-    entry.lease.unref?.();
+    this.startLease(key, entry);
 
     // Messages in one conversation reach the queue in arrival order, even
     // when an earlier one is still downloading an attachment.
@@ -822,10 +809,13 @@ export class GoogleChatInterface implements Interface {
       releaseHandoff();
     };
 
+    let persisted = false;
     try {
       // Persist before handing off: a crash from here on is detected on redelivery.
+      // If persistence fails (e.g. ENOSPC), abort without handoff or ack so Pub/Sub can redeliver.
       await this.state.markInflight(key);
-      if (t.dm) await this.state.setDm(t.sender, t.space.name);
+      persisted = true;
+      if (t.dm) await this.state.setDm(t.sender, t.space.name).catch(() => {});
 
       // /restart runs outside the queue and kills the process; ack first so a
       // redelivery can never repeat it. Other text keeps ack-after-reply.
@@ -869,7 +859,6 @@ export class GoogleChatInterface implements Interface {
       } catch (err: any) {
         const reason = String(err?.message || err || "Error processing message.");
         log.error("googlechat", `turn failed in ${t.space.name}: ${reason}`);
-        // Error details only go to DMs; a space may include people who aren't allowlisted.
         const notice = t.dm ? `⚠️ ${reason.slice(0, 300)}` : SPACE_ERROR_TEXT;
         await this.post(t.target, notice, key, REPLY_RETRIES).catch(() => {});
         return;
@@ -882,10 +871,12 @@ export class GoogleChatInterface implements Interface {
     } finally {
       await release();
       if (entry.lease) clearInterval(entry.lease);
-      await this.state.markDone(key);
-      if (!entry.acked) {
-        entry.acked = true;
-        await this.ack(entry.ackIds);
+      if (persisted) {
+        await this.state.markDone(key).catch(() => {});
+        if (!entry.acked) {
+          entry.acked = true;
+          await this.ack(entry.ackIds);
+        }
       }
       this.inflight.delete(key);
     }
@@ -899,14 +890,6 @@ export class GoogleChatInterface implements Interface {
       return { space: space.name, thread: threadName };
     }
     return { space: space.name };
-  }
-
-  private rememberRefusal(memo: string) {
-    this.refused.add(memo);
-    this.refusedOrder.push(memo);
-    if (this.refusedOrder.length > REFUSAL_MEMO_MAX) {
-      for (const old of this.refusedOrder.splice(0, 1000)) this.refused.delete(old);
-    }
   }
 
   // --- Sending -------------------------------------------------------------
@@ -972,8 +955,8 @@ export class GoogleChatInterface implements Interface {
 
   /**
    * Outbound send used by announce() and the message tool. `target` may be a
-   * thread (`spaces/X/threads/Y`), a space (`spaces/X`), or an allowlisted
-   * user (email or `users/<id>`) who has DMed the agent, or by ID.
+   * thread (`spaces/X/threads/Y`), a space (`spaces/X`), or a `users/<id>`
+   * (resolved from pairing/DM cache or `spaces:findDirectMessage`).
    */
   async sendToUser(target: string, text: string): Promise<boolean> {
     try {
@@ -998,28 +981,19 @@ export class GoogleChatInterface implements Interface {
       return null;
     }
     if (space) {
-      if (this.allowedSpaces.size > 0 && !this.allowedSpaces.has(space) && !this.state.isKnownDm(space)) {
-        log.warn("googlechat", `not sending to non-allowlisted space ${space}`);
-        return null;
-      }
       return thread ? { space, thread: target } : { space };
     }
-    const who = normalizeAllowEntry(target);
-    if (!this.allowedUsers.has(who)) {
-      log.warn("googlechat", `not sending to non-allowlisted user ${who}`);
-      return null;
-    }
-    const known = this.state.getDm(who);
+    const known = this.state.getDm(target);
     if (known) return { space: known };
-    if (who.startsWith("users/")) {
+    if (USER_NAME.test(target)) {
       try {
-        const dm = await this.api("GET", `${CHAT_API}/spaces:findDirectMessage?name=${encodeURIComponent(who)}`);
+        const dm = await this.api("GET", `${CHAT_API}/spaces:findDirectMessage?name=${encodeURIComponent(target)}`);
         if (typeof dm?.name === "string" && SPACE_NAME.test(dm.name)) {
-          await this.state.setDm(who, dm.name);
+          await this.state.setDm(target, dm.name).catch(() => {});
           return { space: dm.name };
         }
       } catch (err: any) {
-        log.warn("googlechat", `findDirectMessage failed for ${who}: ${err?.message || err}`);
+        log.warn("googlechat", `findDirectMessage failed for ${target}: ${err?.message || err}`);
       }
     }
     return null;

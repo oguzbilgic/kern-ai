@@ -454,6 +454,8 @@ export async function scaffoldAgent(opts: ScaffoldOpts): Promise<void> {
 .kern/backups/
 .kern/*.db
 .kern/google-chat.json
+.kern/google-chat.json.bak
+.kern/google-chat.json.tmp
 node_modules/
 `;
 

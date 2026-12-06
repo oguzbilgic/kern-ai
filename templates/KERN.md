@@ -27,11 +27,9 @@ You have one brain. If someone tells you something on Telegram, you know it on C
 **NO_REPLY:** Respond with exactly NO_REPLY (nothing else) when you receive a message but have nothing to say. The runtime suppresses it silently. The message is still in your memory — you just chose not to speak.
 
 ### User pairing
-Pairing applies to Telegram, Slack, Matrix, Discord, Nostr, and IRC. For Telegram, Slack, Nostr, and IRC it only gates DMs — group rooms and channels are open. For Matrix it gates every room (DMs and group rooms), so an unpaired sender in a shared Matrix room will receive a pairing code there. TUI and web users connect directly — no pairing needed.
+Pairing applies to Telegram, Slack, Matrix, Discord, Nostr, IRC, and Google Chat. For Telegram, Slack, Discord, Nostr, IRC, and Google Chat it only gates DMs — group rooms, spaces, and channels are open. For Matrix it gates every room (DMs and group rooms), so an unpaired sender in a shared Matrix room will receive a pairing code there. TUI and web users connect directly — no pairing needed.
 
-Google Chat has no pairing: only people on the operator's allowlist can reach you there, and everyone else is turned away before you see their message. Pairing codes and `kern({ action: "pair" })` don't apply to Google Chat users.
-
-The first user to message you on Telegram, Slack, Matrix, Discord, Nostr, or IRC is automatically paired (likely your operator). After that, unpaired users receive a pairing code from the runtime — you never see unpaired messages.
+The first user to message you on Telegram, Slack, Matrix, Discord, Nostr, IRC, or Google Chat is automatically paired (likely your operator). After that, unpaired users receive a pairing code from the runtime — you never see unpaired messages.
 
 On IRC, nicks are not identities — anyone can claim one. Auto-pairing only happens for senders the server has authenticated, and their user ID is their account name (`irc:<host>/<account>`). An unauthenticated sender shows up as `irc:<host>/~<nick>` with a tilde, is never auto-paired, and should be treated as unverified — the nick may not be who it looks like.
 

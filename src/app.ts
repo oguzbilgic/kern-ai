@@ -6,7 +6,7 @@ import { SlackInterface } from "./interfaces/slack.js";
 import { MatrixInterface, isMatrixUserId } from "./interfaces/matrix.js";
 import { NostrInterface, parseRelayList } from "./interfaces/nostr.js";
 import { IrcInterface, parseIrcUrls } from "./interfaces/irc.js";
-import { GoogleChatInterface, parseList, parseMaxEventAge, resolveCredentialsPath } from "./interfaces/google-chat.js";
+import { GoogleChatInterface, parseMaxEventAge, resolveCredentialsPath } from "./interfaces/google-chat.js";
 import { CliInterface } from "./interfaces/cli.js";
 import { loadConfig, saveConfigField, type KernConfig } from "./config.js";
 import { migrateAgentFiles } from "./migrations/index.js";
@@ -591,15 +591,14 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
   }
 
   // Start Google Chat if configured. Events arrive over a Pub/Sub pull
-  // subscription (outbound HTTPS only); access is an env allowlist.
+  // subscription (outbound HTTPS only).
   const googleChatSubscription = process.env.GOOGLE_CHAT_SUBSCRIPTION;
   let googleChatBot: GoogleChatInterface | null = null;
   if (!forceCli && googleChatSubscription) {
     googleChatBot = new GoogleChatInterface({
       subscription: googleChatSubscription,
       credentialsPath: resolveCredentialsPath(process.env),
-      allowedUsers: parseList(process.env.GOOGLE_CHAT_ALLOWED_USERS),
-      allowedSpaces: parseList(process.env.GOOGLE_CHAT_ALLOWED_SPACES),
+      pairing,
       maxEventAgeSec: parseMaxEventAge(process.env.GOOGLE_CHAT_MAX_EVENT_AGE),
       stateFile: join(agentDir, ".kern", "google-chat.json"),
     });
@@ -670,10 +669,6 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
       // chatId is "<host>/<nick-or-channel>" — fall back to a bare userId of
       // the same shape so the agent can address a channel it hasn't paired.
       chatId = pairing.getChatId(userId) || userId.replace(/^irc:/, "");
-    } else if (iface === "googlechat") {
-      // Google Chat users are never in pairing.json; the interface resolves
-      // an allowlisted email/users/<id>, a space, or a thread itself.
-      chatId = userId;
     } else {
       chatId = pairing.getChatId(userId) || userId;
     }
