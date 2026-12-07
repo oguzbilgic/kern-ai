@@ -162,6 +162,15 @@ function officialClient(ref: ResolvedModel) {
   return createOpenAI({ baseURL: ref.baseURL, apiKey: apiKey(ref) });
 }
 
+/** Google's own OpenAI-compatible endpoint. */
+function isGoogleEndpoint(baseURL: string): boolean {
+  try {
+    return new URL(baseURL).hostname === "generativelanguage.googleapis.com";
+  } catch {
+    return false;
+  }
+}
+
 function compatibleClient(ref: ResolvedModel) {
   return createOpenAICompatible({ name: "openai", baseURL: ref.baseURL, apiKey: apiKey(ref), headers: ref.provider === "openrouter" ? OPENROUTER_HEADERS : undefined });
 }
@@ -186,6 +195,13 @@ export function createResolvedModel(ref: ResolvedModel, audio = false): Language
     return createOpenAI({ baseURL: ref.baseURL, apiKey: key ?? "unused", ...(ref.auth === "none" ? { fetch: fetchWithoutAuth } : {}) }).responses(ref.model);
   }
   if (isHostedOpenAI(ref)) return officialClient(ref).chat(ref.model);
+  if (isGoogleEndpoint(ref.baseURL)) {
+    // Gemini rejects the request after a tool result unless each tool call's
+    // thought_signature comes back. The compatible client captures it under
+    // its own name but only re-sends it from the `google` namespace
+    // (vercel/ai#18962), so chat models on Google's host take that name.
+    return createOpenAICompatible({ name: "google", baseURL: ref.baseURL, apiKey: key, includeUsage: true }).chatModel(ref.model);
+  }
   return compatibleClient(ref).chatModel(ref.model);
 }
 
