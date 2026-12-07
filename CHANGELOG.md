@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixes
+- **Tool calls work against Google's OpenAI-compatible endpoint** ([#336](https://github.com/oguzbilgic/kern-ai/pull/336)) — with `baseURL` at `generativelanguage.googleapis.com`, the request after a tool result failed with `400 Function call is missing a thought_signature`, because the compatible client only sends Google's signature back under the `google` provider name. Chat models on that host now use it. Other endpoints are unchanged.
+
 ## v0.44.1 (2026-11-09)
 
 ### Improvements
