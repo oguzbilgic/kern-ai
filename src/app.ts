@@ -707,7 +707,10 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
       });
     } catch (err: any) {
       // Same as adapters do for a failed user turn: the chat hears about it.
-      await sendToChat(origin.interface, target, `⚠️ ${String(err?.message || err).slice(0, 300)}`).catch(() => false);
+      // Google Chat keeps the details to DMs, since a space is shared.
+      const detail = `⚠️ ${String(err?.message || err).slice(0, 300)}`;
+      const notice = origin.interface === "googlechat" && googleChatBot ? googleChatBot.errorNotice(target, detail) : detail;
+      await sendToChat(origin.interface, target, notice).catch(() => false);
       throw err;
     }
     if (isSilentReply(reply)) return reply;

@@ -997,3 +997,65 @@ test("streamed download over the size cap is cut off even without a content-leng
   assert.equal(t.delivered[0].attachments, undefined);
   assert.match(t.delivered[0].text, /big\.bin \(not downloaded\)/);
 });
+
+test("chunkForGoogleChat never splits a surrogate pair on a hard cut", () => {
+  const text = "A" + "\u{1F600}".repeat(2500);
+  const chunks = chunkForGoogleChat(text);
+  assert.ok(chunks.length > 1);
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  for (const c of chunks) assert.ok(!lone.test(c), "no unmatched surrogate half in a chunk");
+  assert.equal(chunks.join(""), text);
+});
+
+test("/restart with an attachment note is a normal turn, not acked early", async () => {
+  const gate = deferred<string>();
+  const t = await setup({ reply: () => gate.promise });
+  await t.gc.handleReceived(received(addonMessage({
+    text: "/restart",
+    attachment: [{ contentName: "plan.gdoc", driveDataRef: { driveFileId: "abc" }, source: "DRIVE_FILE" }],
+  }), "ack-att"));
+  await waitFor(() => t.delivered.length === 1);
+  assert.match(t.delivered[0].text, /^\/restart\n\[attachment: plan\.gdoc/);
+  assert.deepEqual(t.acks(), [], "kern runs this as a turn, so it keeps ack-after-reply");
+  gate.resolve("ok");
+  await t.gc.idle();
+  assert.deepEqual(t.acks(), ["ack-att"]);
+});
+
+test("a folded follow-up (NO_REPLY) isn't acked until the earlier reply in its conversation is posted", async () => {
+  const chatGate = deferred<void>();
+  const t = await setup({ chatGate: chatGate.promise, reply: (m) => (m.text === "second" ? "NO_REPLY" : "the answer") });
+  await t.gc.handleReceived(received(addonMessage({ text: "first" }), "ack-1"));
+  await t.gc.handleReceived(received(addonMessage({ text: "second" }), "ack-2"));
+  await waitFor(() => t.delivered.length === 2 && t.posts().length === 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(t.acks(), [], "neither is acked while the reply POST is pending");
+  const state = JSON.parse(await readFile(t.stateFile, "utf8"));
+  assert.equal(Object.keys(state.inflight ?? {}).length, 2, "both keep their in-flight markers");
+  chatGate.resolve();
+  await t.gc.idle();
+  assert.deepEqual([...t.acks()].sort(), ["ack-1", "ack-2"]);
+});
+
+test("a turn that replies before an earlier one doesn't stall a later folded follow-up", async () => {
+  const first = deferred<string>();
+  const t = await setup({ reply: (m) => (m.text === "one" ? first.promise : m.text === "three" ? "NO_REPLY" : "reply two") });
+  await t.gc.handleReceived(received(addonMessage({ text: "one" }), "ack-1"));
+  await t.gc.handleReceived(received(addonMessage({ text: "two" }), "ack-2"));
+  await t.gc.handleReceived(received(addonMessage({ text: "three" }), "ack-3"));
+  await waitFor(() => t.acks().includes("ack-2"));
+  assert.ok(!t.acks().includes("ack-3"), "the follow-up waits for turn one's reply");
+  first.resolve("reply one");
+  await t.gc.idle();
+  assert.deepEqual([...t.acks()].sort(), ["ack-1", "ack-2", "ack-3"]);
+});
+
+test("errorNotice: details only for a known DM; spaces, threads and unknown targets get the generic notice", async () => {
+  const t = await setup();
+  await t.gc.handleReceived(received(addonMessage({ text: "hi" })));
+  await t.gc.idle();
+  assert.equal(t.gc.errorNotice("spaces/DM1", "⚠️ ENOENT /home/x"), "⚠️ ENOENT /home/x");
+  assert.equal(t.gc.errorNotice("spaces/ROOM1", "⚠️ ENOENT /home/x"), SPACE_ERROR_TEXT);
+  assert.equal(t.gc.errorNotice("spaces/ROOM1/threads/t1", "⚠️ ENOENT /home/x"), SPACE_ERROR_TEXT);
+  assert.equal(t.gc.errorNotice("users/111", "⚠️ ENOENT /home/x"), SPACE_ERROR_TEXT);
+});

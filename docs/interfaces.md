@@ -42,7 +42,7 @@ The agent sees who's talking, from which channel, and when — and adapts behavi
 | `matrix` | `matrix:<roomId>` | `src/interfaces/matrix.ts` | Matrix user |
 | `nostr` | `nostr:<npub>` | `src/interfaces/nostr.ts` | Nostr DM sender |
 | `irc` | `irc:<host>/<target>` | `src/interfaces/irc.ts` | IRC user (DM or channel) |
-| `googlechat` | `googlechat:<space>` or `googlechat:<space>/threads/<id>` | `src/interfaces/google-chat.ts` | Allowlisted Google Chat user (DM or @mention in a space) |
+| `googlechat` | `googlechat:<space>` or `googlechat:<space>/threads/<id>` | `src/interfaces/google-chat.ts` | Paired Google Chat user in a DM, or anyone who @mentions the app in a space |
 | `cli` | `cli` | `src/interfaces/cli.ts` | CLI invocation |
 | `web` | `web` | HTTP POST to `/message` | Web UI user |
 | `tui` | `tui` | HTTP POST to `/message` | TUI client |

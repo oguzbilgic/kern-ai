@@ -258,6 +258,9 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
     let idx = remaining.lastIndexOf("\n", budget);
     if (idx <= 0 || idx < budget * 0.5) idx = remaining.lastIndexOf(" ", budget);
     if (idx <= 0 || idx < budget * 0.5) idx = budget;
+    // Don't cut between the two halves of a surrogate pair (emoji and other astral characters).
+    const code = remaining.charCodeAt(idx - 1);
+    if (code >= 0xd800 && code <= 0xdbff) idx--;
     let chunk = remaining.slice(0, idx).trimEnd();
     // Remove only the single newline separating the chunks so leading indentation
     // on the next line (e.g. Python/YAML inside a code block) is preserved.
@@ -459,6 +462,8 @@ export class GoogleChatInterface implements Interface {
   private inflight = new Map<string, InflightEntry>();
   private turns = new Set<Promise<void>>();
   private spaceWrite = new Map<string, Promise<void>>();
+  /** Per conversation: settles once every turn so far has finished posting its reply. */
+  private deliveryChain = new Map<string, Promise<void>>();
   private lastWrite = new Map<string, number>();
   private useMarkdown = true;
 
@@ -801,6 +806,17 @@ export class GoogleChatInterface implements Interface {
     handoff.then(() => {
       if (this.handoffChain.get(channel) === handoff) this.handoffChain.delete(channel);
     });
+    // A message folded into an earlier turn gets NO_REPLY as soon as the model
+    // finishes, while that turn's reply may still be retrying. It stays in
+    // flight (marker, lease, no ack) until the replies before it are delivered.
+    const previousDelivery = this.deliveryChain.get(channel) ?? Promise.resolve();
+    let settleDelivery!: () => void;
+    const delivered = new Promise<void>((r) => { settleDelivery = r; });
+    const delivery = previousDelivery.then(() => delivered);
+    this.deliveryChain.set(channel, delivery);
+    delivery.then(() => {
+      if (this.deliveryChain.get(channel) === delivery) this.deliveryChain.delete(channel);
+    });
     let released = false;
     const release = async () => {
       if (released) return;
@@ -817,13 +833,6 @@ export class GoogleChatInterface implements Interface {
       persisted = true;
       if (t.dm) await this.state.setDm(t.sender, t.space.name).catch(() => {});
 
-      // /restart runs outside the queue and kills the process; ack first so a
-      // redelivery can never repeat it. Other text keeps ack-after-reply.
-      if (/^[/!]restart$/.test(t.text.trim())) {
-        await this.ack(entry.ackIds);
-        entry.acked = true;
-      }
-
       const attachments: Attachment[] = [];
       const notes = [...t.placeholders];
       for (const ref of t.downloadable) {
@@ -835,6 +844,15 @@ export class GoogleChatInterface implements Interface {
         else notes.push(`[attachment: ${ref.contentName || "file"} (not downloaded)]`);
       }
       const text = [t.text, ...notes].filter(Boolean).join("\n");
+
+      // /restart runs outside the queue and kills the process; ack first so a
+      // redelivery can never repeat it. Checked on the text kern will see, so
+      // "/restart" plus an attachment note is a normal turn. Other text keeps
+      // ack-after-reply.
+      if (/^[/!]restart$/.test(text.trim())) {
+        await this.ack(entry.ackIds);
+        entry.acked = true;
+      }
 
       log("googlechat", `message from ${t.sender} in ${t.space.name}${attachments.length ? ` +${attachments.length} file(s)` : ""}`);
 
@@ -867,8 +885,11 @@ export class GoogleChatInterface implements Interface {
         await this.post(t.target, reply, key, REPLY_RETRIES).catch((err) => {
           log.error("googlechat", `reply lost in ${t.space.name} after retries: ${err?.message || err}`);
         });
+      } else {
+        await previousDelivery;
       }
     } finally {
+      settleDelivery();
       await release();
       if (entry.lease) clearInterval(entry.lease);
       if (persisted) {
@@ -951,6 +972,15 @@ export class GoogleChatInterface implements Interface {
         attempt++;
       }
     }
+  }
+
+  /**
+   * The error text to send to an announce() target: the details in a DM, a
+   * generic notice anywhere else, as runTurn does for a failed turn.
+   */
+  errorNotice(target: string, detail: string): string {
+    const space = THREAD_NAME.test(target) ? target.slice(0, target.indexOf("/threads/")) : target;
+    return SPACE_NAME.test(space) && this.state.isKnownDm(space) ? detail : SPACE_ERROR_TEXT;
   }
 
   /**
