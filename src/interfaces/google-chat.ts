@@ -258,6 +258,13 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
     let idx = remaining.lastIndexOf("\n", budget);
     if (idx <= 0 || idx < budget * 0.5) idx = remaining.lastIndexOf(" ", budget);
     if (idx <= 0 || idx < budget * 0.5) idx = budget;
+    // Never split a UTF-16 surrogate pair: if the code unit before the cut is a
+    // high surrogate, its low surrogate belongs to it, so back the boundary up
+    // by one unit and keep the whole code point in the next chunk.
+    if (idx > 0 && idx < remaining.length) {
+      const prev = remaining.charCodeAt(idx - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) idx--;
+    }
     let chunk = remaining.slice(0, idx).trimEnd();
     // Remove only the single newline separating the chunks so leading indentation
     // on the next line (e.g. Python/YAML inside a code block) is preserved.
@@ -461,6 +468,12 @@ export class GoogleChatInterface implements Interface {
   private spaceWrite = new Map<string, Promise<void>>();
   private lastWrite = new Map<string, number>();
   private useMarkdown = true;
+  // Per-channel in-flight reply delivery. When a message is folded into an
+  // earlier turn (the queue resolves it with NO_REPLY), the reply that answers
+  // it is posted by that earlier turn. Folded messages wait on this promise
+  // before marking themselves done/acked, so a crash mid-delivery redelivers
+  // them instead of losing their content.
+  private pendingDelivery = new Map<string, Promise<void>>();
 
   private _status: "connected" | "disconnected" | "error" = "disconnected";
   private _statusDetail?: string;
@@ -817,13 +830,6 @@ export class GoogleChatInterface implements Interface {
       persisted = true;
       if (t.dm) await this.state.setDm(t.sender, t.space.name).catch(() => {});
 
-      // /restart runs outside the queue and kills the process; ack first so a
-      // redelivery can never repeat it. Other text keeps ack-after-reply.
-      if (/^[/!]restart$/.test(t.text.trim())) {
-        await this.ack(entry.ackIds);
-        entry.acked = true;
-      }
-
       const attachments: Attachment[] = [];
       const notes = [...t.placeholders];
       for (const ref of t.downloadable) {
@@ -835,6 +841,16 @@ export class GoogleChatInterface implements Interface {
         else notes.push(`[attachment: ${ref.contentName || "file"} (not downloaded)]`);
       }
       const text = [t.text, ...notes].filter(Boolean).join("\n");
+
+      // /restart runs outside the queue and kills the process; ack first so a
+      // redelivery can never repeat it. Other text keeps ack-after-reply.
+      // Match the assembled text (after attachment placeholders) so the ack is
+      // consistent with what onMessage receives — "/restart" carrying an
+      // attachment is not a clean restart command and must not be acked as one.
+      if (/^[/!]restart$/.test(text.trim())) {
+        await this.ack(entry.ackIds);
+        entry.acked = true;
+      }
 
       log("googlechat", `message from ${t.sender} in ${t.space.name}${attachments.length ? ` +${attachments.length} file(s)` : ""}`);
 
@@ -864,9 +880,21 @@ export class GoogleChatInterface implements Interface {
         return;
       }
       if (!isNoReply(reply)) {
-        await this.post(t.target, reply, key, REPLY_RETRIES).catch((err) => {
+        // Track the delivery so folded follow-ups in this channel can stay
+        // in flight until this reply settles (see the else branch below).
+        const delivery = this.post(t.target, reply, key, REPLY_RETRIES).catch((err) => {
           log.error("googlechat", `reply lost in ${t.space.name} after retries: ${err?.message || err}`);
         });
+        this.pendingDelivery.set(channel, delivery);
+        await delivery;
+        if (this.pendingDelivery.get(channel) === delivery) this.pendingDelivery.delete(channel);
+      } else {
+        // Folded into an earlier turn in this channel: the queue resolved this
+        // message with NO_REPLY because its content was merged into the reply
+        // posted above. Stay in flight until that reply settles so a crash
+        // during delivery redelivers this message instead of losing it.
+        const delivery = this.pendingDelivery.get(channel);
+        if (delivery) await delivery.catch(() => {});
       }
     } finally {
       await release();
