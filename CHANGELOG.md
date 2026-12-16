@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.45.0 (2026-12-15)
+
+### Features
+- **Google Chat interface** ([#449](https://github.com/oguzbilgic/kern-ai/pull/449), originally [#448](https://github.com/oguzbilgic/kern-ai/pull/448)) — outbound-only Google Chat integration via Cloud Pub/Sub pull subscriptions and Chat API service-account auth (`GOOGLE_CHAT_CREDENTIALS`, `GOOGLE_CHAT_SUBSCRIPTION`). Supports Workspace add-on and classic events, `PairingManager` DM pairing, `@mention` space replies, inbound attachments, `message` tool delivery, and retry/ack handling.
 
 ## v0.44.1 (2026-11-09)
 
