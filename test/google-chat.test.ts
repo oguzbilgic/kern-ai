@@ -85,6 +85,7 @@ async function setup(opts: {
   leaseIntervalMs?: number;
   chatGate?: Promise<void>;
   pulls?: Array<{ status: number; body?: any }>;
+  ackResponses?: Array<{ status: number; body?: string; networkError?: boolean }>;
   maxFileSize?: number;
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "kern-gchat-"));
@@ -100,11 +101,18 @@ async function setup(opts: {
   const sleeps: number[] = [];
   const delivered: IncomingMessage[] = [];
   const chatResponses = [...(opts.chatResponses ?? [])];
+  const ackResponses = [...(opts.ackResponses ?? [])];
 
   const fetchImpl = (async (input: any, init: any = {}) => {
     const url = String(input);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method: init.method || "GET", url, body, signal: init.signal });
+    if (url.endsWith(":acknowledge")) {
+      const next = ackResponses.shift();
+      if (next?.networkError) throw new TypeError("fetch failed");
+      if (next && next.status !== 200) return new Response(next.body ?? "", { status: next.status });
+      return new Response("{}", { status: 200 });
+    }
     if (url.endsWith(":pull")) {
       const next = (opts.pulls ?? []).shift();
       if (next) return new Response(JSON.stringify(next.body ?? {}), { status: next.status });
@@ -725,6 +733,41 @@ test("every Chat post carries a requestId, so a retried POST can't double-post",
   assert.ok(ids.every((id) => id && id.length === 32));
   assert.equal(ids[0], ids[1], "the retry reuses the requestId");
   assert.notEqual(ids[1], ids[2]);
+});
+
+test("/restart does not execute if Pub/Sub acknowledge keeps failing", async () => {
+  const t = await setup({
+    ackResponses: [
+      { status: 503 },
+      { status: 503 },
+      { status: 503 },
+      { status: 503 },
+      { status: 503 },
+    ],
+  });
+  await captureLogs(async () => {
+    await t.gc.handleReceived(received(addonMessage({ text: "/restart" }), "ack-restart-fail"));
+    await t.gc.idle();
+  });
+  assert.equal(t.delivered.length, 0, "onMessage must not run /restart without confirmed ack");
+  assert.equal(t.acks().length, 5, "initial ack + 3 retries before bail + finally fallback ack attempt");
+  assert.match(t.posts()[0].body.text, /Could not acknowledge `\/restart`/);
+});
+
+test("/restart retries Pub/Sub acknowledge and proceeds once ack succeeds", async () => {
+  const t = await setup({
+    ackResponses: [
+      { status: 503 },
+      { status: 200 },
+    ],
+  });
+  await captureLogs(async () => {
+    await t.gc.handleReceived(received(addonMessage({ text: "/restart" }), "ack-restart-retry"));
+    await t.gc.idle();
+  });
+  assert.equal(t.delivered.length, 1);
+  assert.equal(t.delivered[0].text, "/restart");
+  assert.equal(t.acks().length, 2);
 });
 
 test("every API request has an abort signal (timeouts)", async () => {

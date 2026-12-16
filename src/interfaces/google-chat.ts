@@ -462,13 +462,15 @@ export class GoogleChatInterface implements Interface {
     return this.api("POST", `${PUBSUB_API}/${this.opts.subscription}:${method}`, body, signal, timeoutMs);
   }
 
-  private async ack(ackIds: string[]): Promise<void> {
-    if (ackIds.length === 0) return;
+  private async ack(ackIds: string[]): Promise<boolean> {
+    if (ackIds.length === 0) return true;
     try {
       await this.pubsub("acknowledge", { ackIds });
+      return true;
     } catch (err: any) {
       if (ackIds.length > 1) return this.ack(ackIds.slice(-1));
       log.warn("googlechat", `ack failed: ${err?.message || err}`);
+      return false;
     }
   }
 
@@ -709,7 +711,17 @@ export class GoogleChatInterface implements Interface {
       // consistent with what onMessage receives — "/restart" carrying an
       // attachment is not a clean restart command and must not be acked as one.
       if (/^[/!]restart$/.test(text.trim())) {
-        await this.ack(entry.ackIds);
+        let acked = await this.ack(entry.ackIds);
+        for (let attempt = 0; !acked && attempt < 3; attempt++) {
+          await this.sleep(Math.min(1000 * 2 ** attempt, 5000));
+          acked = await this.ack(entry.ackIds);
+        }
+        if (!acked) {
+          log.warn("googlechat", "skipping /restart because Pub/Sub acknowledge failed");
+          await this.post(t.target, "⚠️ Could not acknowledge `/restart` in Pub/Sub; please retry.", key, REPLY_RETRIES)
+            .catch((err) => log.warn("googlechat", `restart failure notice lost: ${err?.message || err}`));
+          return;
+        }
         entry.acked = true;
       }
 
