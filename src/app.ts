@@ -6,6 +6,7 @@ import { SlackInterface } from "./interfaces/slack.js";
 import { MatrixInterface, isMatrixUserId } from "./interfaces/matrix.js";
 import { NostrInterface, parseRelayList } from "./interfaces/nostr.js";
 import { IrcInterface, parseIrcUrls } from "./interfaces/irc.js";
+import { GoogleChatInterface, parseMaxEventAge, resolveCredentialsPath } from "./interfaces/google-chat.js";
 import { CliInterface } from "./interfaces/cli.js";
 import { loadConfig, saveConfigField, type KernConfig } from "./config.js";
 import { migrateAgentFiles } from "./migrations/index.js";
@@ -589,6 +590,26 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     });
   }
 
+  // Start Google Chat if configured. Events arrive over a Pub/Sub pull
+  // subscription (outbound HTTPS only).
+  const googleChatSubscription = process.env.GOOGLE_CHAT_SUBSCRIPTION;
+  let googleChatBot: GoogleChatInterface | null = null;
+  if (!forceCli && googleChatSubscription) {
+    googleChatBot = new GoogleChatInterface({
+      subscription: googleChatSubscription,
+      credentialsPath: resolveCredentialsPath(process.env),
+      pairing,
+      maxEventAgeSec: parseMaxEventAge(process.env.GOOGLE_CHAT_MAX_EVENT_AGE),
+    });
+    // start() is non-blocking: config errors set status "error"; the pull
+    // loop retries transient failures and reports via status/statusDetail.
+    await googleChatBot.start({
+      onMessage: async (msg, onEvent) => {
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId);
+      },
+    });
+  }
+
   // Register interface status reporting
   setInterfaceStatusFn(() => {
     const statuses: InterfaceStatus[] = [];
@@ -610,6 +631,9 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     if (ircBot) {
       statuses.push({ name: "irc", status: ircBot.status, detail: ircBot.statusDetail });
     }
+    if (googleChatBot) {
+      statuses.push({ name: "googlechat", status: googleChatBot.status, detail: googleChatBot.statusDetail });
+    }
     return statuses;
   });
 
@@ -624,6 +648,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
       case "nostr": return nostrBot ? nostrBot.sendToUser(chatId, text) : false;
       case "discord": return discordBot ? discordBot.sendToUser(chatId, text) : false;
       case "irc": return ircBot ? ircBot.sendToUser(chatId, text) : false;
+      case "googlechat": return googleChatBot ? googleChatBot.sendToUser(chatId, text) : false;
       default: return false;
     }
   };
@@ -747,6 +772,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     if (nostrBot) await nostrBot.stop().catch(() => {});
     if (discordBot) await discordBot.stop().catch(() => {});
     if (ircBot) await ircBot.stop().catch(() => {});
+    if (googleChatBot) await googleChatBot.stop().catch(() => {});
     await plugins.shutdown(pluginCtx);
     server.stop();
     memoryDB.close();
