@@ -1,5 +1,7 @@
 # Changelog
 
+## Unreleased
+
 ## v0.45.0 (2026-12-15)
 
 ### Features
