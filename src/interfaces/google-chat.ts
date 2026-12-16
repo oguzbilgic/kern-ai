@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from "crypto";
-import { readFile, rename, mkdir, open } from "fs/promises";
-import { dirname } from "path";
 import type { Attachment, Interface, StartOptions } from "./types.js";
 import type { PairingManager } from "../pairing.js";
 import { loadServiceAccountKey, ServiceAccountTokenSource, type TokenSource } from "./google-auth.js";
@@ -40,7 +38,6 @@ const MEDIA_TIMEOUT_MS = 120_000;
 const AUTH_ERROR_RETRY_MS = 5 * 60_000;
 const REPLY_RETRIES = 9; // 151 s of backoff (1+2+4+8+16+30x4), all under the lease
 
-export const RESTART_TEXT = "I restarted while handling this message, so I didn't finish it. Please send it again.";
 export const SPACE_ERROR_TEXT = "Something went wrong while handling that message.";
 
 // Names from the event end up in request paths and logs, so only the shapes
@@ -280,125 +277,6 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
 }
 
 // ---------------------------------------------------------------------------
-// Persisted state: dedupe keys and DM routing
-// ---------------------------------------------------------------------------
-
-interface StateData {
-  version: 1;
-  /** Keys handed to the agent whose turn hasn't finished. Survivors at startup mean a crash mid-turn. */
-  inflight: string[];
-  /** Keys fully handled, newest last, capped. */
-  done: string[];
-  /** Sender id (email or users/<id>) → DM space name, for the message tool. */
-  dms: Record<string, string>;
-}
-
-class StateStore {
-  private data: StateData = { version: 1, inflight: [], done: [], dms: {} };
-  private doneSet = new Set<string>();
-  private previousInflight = new Set<string>();
-  private writeChain: Promise<void> = Promise.resolve();
-
-  constructor(private file: string) {}
-
-  async load(): Promise<void> {
-    // The previous good copy is kept as .bak, so a torn write falls back to it.
-    const parsed = (await this.readState(this.file)) ?? (await this.readState(`${this.file}.bak`));
-    this.data = {
-      version: 1,
-      inflight: Array.isArray(parsed?.inflight)
-        ? parsed.inflight.filter((k: any) => typeof k === "string")
-        : [],
-      done: Array.isArray(parsed?.done) ? parsed.done.filter((k: any) => typeof k === "string") : [],
-      dms: parsed?.dms && typeof parsed.dms === "object"
-        ? Object.fromEntries(Object.entries(parsed.dms).filter((e): e is [string, string] => typeof e[1] === "string" && SPACE_NAME.test(e[1])))
-        : {},
-    };
-    this.doneSet = new Set(this.data.done);
-    this.previousInflight = new Set(this.data.inflight);
-  }
-
-  private async readState(file: string): Promise<any | null> {
-    let raw: string;
-    try {
-      raw = await readFile(file, "utf-8");
-    } catch (err: any) {
-      if (err?.code !== "ENOENT") log.error("googlechat", `cannot read ${file}: ${err?.code || err}`);
-      return null;
-    }
-    try {
-      return JSON.parse(raw);
-    } catch {
-      log.error("googlechat", `${file} is corrupt; ignoring it`);
-      return null;
-    }
-  }
-
-  isDone(key: string): boolean { return this.doneSet.has(key); }
-  wasInflightBeforeRestart(key: string): boolean { return this.previousInflight.has(key); }
-  getDm(sender: string): string | undefined { return this.data.dms[sender]; }
-  isKnownDm(space: string): boolean { return Object.values(this.data.dms).includes(space); }
-
-  async markInflight(key: string): Promise<void> {
-    if (!this.data.inflight.includes(key)) this.data.inflight.push(key);
-    await this.save();
-  }
-
-  async markDone(key: string): Promise<void> {
-    this.data.inflight = this.data.inflight.filter((k) => k !== key);
-    this.previousInflight.delete(key);
-    if (!this.doneSet.has(key)) {
-      this.doneSet.add(key);
-      this.data.done.push(key);
-      if (this.data.done.length > DONE_KEYS_KEPT) {
-        for (const old of this.data.done.splice(0, this.data.done.length - DONE_KEYS_KEPT)) this.doneSet.delete(old);
-      }
-    }
-    await this.save();
-  }
-
-  async setDm(sender: string, space: string): Promise<void> {
-    if (this.data.dms[sender] === space) return;
-    this.data.dms[sender] = space;
-    await this.save();
-  }
-
-  async forgetSpace(space: string): Promise<void> {
-    let changed = false;
-    for (const [sender, s] of Object.entries(this.data.dms)) {
-      if (s === space) { delete this.data.dms[sender]; changed = true; }
-    }
-    if (changed) await this.save();
-  }
-
-  /** Serialised atomic writes: fsynced temp file, previous copy kept as .bak, then rename. */
-  private save(): Promise<void> {
-    const snapshot = JSON.stringify(this.data, null, 2) + "\n";
-    const next = this.writeChain.then(async () => {
-      await mkdir(dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp`;
-      const handle = await open(tmp, "w", 0o600);
-      try {
-        await handle.writeFile(snapshot);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await rename(this.file, `${this.file}.bak`).catch((err) => {
-        if (err?.code !== "ENOENT") throw err;
-      });
-      await rename(tmp, this.file);
-    });
-    // Keep the chain alive even if this write fails so future saves still run,
-    // while returning `next` so callers know if persistence failed.
-    this.writeChain = next.catch((err) => {
-      log.error("googlechat", `failed to save state: ${err?.message || err}`);
-    });
-    return next;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Interface
 // ---------------------------------------------------------------------------
 
@@ -407,7 +285,6 @@ export interface GoogleChatOptions {
   credentialsPath: string;
   pairing?: PairingManager | null;
   maxEventAgeSec?: number;
-  stateFile: string;
   /** Test seams. */
   fetchImpl?: typeof fetch;
   tokenSource?: TokenSource;
@@ -458,7 +335,9 @@ export class GoogleChatInterface implements Interface {
   private minWriteIntervalMs: number;
   private maxFileSize: number;
   private handoffChain = new Map<string, Promise<void>>();
-  private state: StateStore;
+  private done = new Set<string>();
+  private doneOrder: string[] = [];
+  private dmSpaces = new Map<string, string>();
   private onMessage: StartOptions["onMessage"] | null = null;
 
   private running = false;
@@ -489,7 +368,6 @@ export class GoogleChatInterface implements Interface {
     this.leaseIntervalMs = opts.leaseIntervalMs ?? 30_000;
     this.minWriteIntervalMs = opts.minWriteIntervalMs ?? 1100;
     this.maxFileSize = opts.maxFileSize ?? MAX_FILE_SIZE;
-    this.state = new StateStore(opts.stateFile);
   }
 
   get status() { return this._status; }
@@ -512,7 +390,7 @@ export class GoogleChatInterface implements Interface {
     this._status = "disconnected";
   }
 
-  /** Validate config, load credentials and state. Returns false (status error) on a config problem. */
+  /** Validate config and load credentials. Returns false (status error) on a config problem. */
   async init(onMessage: StartOptions["onMessage"]): Promise<boolean> {
     this.onMessage = onMessage;
     const fail = (detail: string) => {
@@ -533,8 +411,24 @@ export class GoogleChatInterface implements Interface {
         return fail(err?.message || "could not load credentials");
       }
     }
-    await this.state.load();
     return true;
+  }
+
+  private markDone(key: string): void {
+    if (this.done.has(key)) return;
+    this.done.add(key);
+    this.doneOrder.push(key);
+    if (this.doneOrder.length > DONE_KEYS_KEPT) {
+      for (const old of this.doneOrder.splice(0, this.doneOrder.length - DONE_KEYS_KEPT)) {
+        this.done.delete(old);
+      }
+    }
+  }
+
+  private forgetSpace(space: string): void {
+    for (const [sender, s] of this.dmSpaces) {
+      if (s === space) this.dmSpaces.delete(sender);
+    }
   }
 
   /** Resolves once every turn started so far has finished. For tests and shutdown. */
@@ -646,7 +540,7 @@ export class GoogleChatInterface implements Interface {
       log.debug("googlechat", `duplicate delivery of in-flight ${key}`);
       return;
     }
-    if (this.state.isDone(key)) {
+    if (this.done.has(key)) {
       log.debug("googlechat", `duplicate delivery of handled ${key}`);
       await this.ack([ackId]);
       return;
@@ -660,7 +554,7 @@ export class GoogleChatInterface implements Interface {
     }
     if (ev.kind === "removed") {
       log("googlechat", `removed from ${ev.space?.name || "?"}`);
-      if (ev.space) await this.state.forgetSpace(ev.space.name);
+      if (ev.space) this.forgetSpace(ev.space.name);
       await this.ack([ackId]);
       return;
     }
@@ -676,10 +570,9 @@ export class GoogleChatInterface implements Interface {
 
     // 2. Stale events (backlog after downtime).
     const eventMs = ev.eventTime ? Date.parse(ev.eventTime) : NaN;
-    const crashedMidTurn = this.state.wasInflightBeforeRestart(key);
-    if (!crashedMidTurn && this.maxEventAgeMs > 0 && Number.isFinite(eventMs) && this.now() - eventMs > this.maxEventAgeMs) {
+    if (this.maxEventAgeMs > 0 && Number.isFinite(eventMs) && this.now() - eventMs > this.maxEventAgeMs) {
       log("googlechat", `dropped stale event sender=${sender} space=${space.name} age=${Math.round((this.now() - eventMs) / 1000)}s`);
-      await this.state.markDone(key).catch(() => {});
+      this.markDone(key);
       await this.ack([ackId]);
       return;
     }
@@ -715,16 +608,6 @@ export class GoogleChatInterface implements Interface {
         await this.ack([ackId]);
         return;
       }
-    }
-
-    // 6. Crashed mid-turn last time: say so instead of running the turn again.
-    //    Keep under the in-flight + lease lifecycle until the notice settles.
-    if (crashedMidTurn) {
-      log.warn("googlechat", `message ${key} was in flight when kern stopped; asking sender=${sender} to resend`);
-      const entry: InflightEntry = { ackIds: [ackId], acked: false };
-      this.inflight.set(key, entry);
-      this.detach(this.runCrashNotice(key, entry, target));
-      return;
     }
 
     let text = (ev.message.argumentText ?? ev.message.text).trim();
@@ -768,23 +651,6 @@ export class GoogleChatInterface implements Interface {
     entry.lease.unref?.();
   }
 
-  private async runCrashNotice(key: string, entry: InflightEntry, target: Target): Promise<void> {
-    this.startLease(key, entry);
-    try {
-      await this.post(target, RESTART_TEXT, `restart:${key}`, REPLY_RETRIES).catch((err) => {
-        log.warn("googlechat", `resend notice failed: ${err?.message || err}`);
-      });
-    } finally {
-      if (entry.lease) clearInterval(entry.lease);
-      await this.state.markDone(key).catch(() => {});
-      if (!entry.acked) {
-        entry.acked = true;
-        await this.ack(entry.ackIds);
-      }
-      this.inflight.delete(key);
-    }
-  }
-
   private async runTurn(t: {
     key: string;
     entry: InflightEntry;
@@ -822,13 +688,8 @@ export class GoogleChatInterface implements Interface {
       releaseHandoff();
     };
 
-    let persisted = false;
     try {
-      // Persist before handing off: a crash from here on is detected on redelivery.
-      // If persistence fails (e.g. ENOSPC), abort without handoff or ack so Pub/Sub can redeliver.
-      await this.state.markInflight(key);
-      persisted = true;
-      if (t.dm) await this.state.setDm(t.sender, t.space.name).catch(() => {});
+      if (t.dm) this.dmSpaces.set(t.sender, t.space.name);
 
       const attachments: Attachment[] = [];
       const notes = [...t.placeholders];
@@ -899,12 +760,10 @@ export class GoogleChatInterface implements Interface {
     } finally {
       await release();
       if (entry.lease) clearInterval(entry.lease);
-      if (persisted) {
-        await this.state.markDone(key).catch(() => {});
-        if (!entry.acked) {
-          entry.acked = true;
-          await this.ack(entry.ackIds);
-        }
+      this.markDone(key);
+      if (!entry.acked) {
+        entry.acked = true;
+        await this.ack(entry.ackIds);
       }
       this.inflight.delete(key);
     }
@@ -1011,13 +870,13 @@ export class GoogleChatInterface implements Interface {
     if (space) {
       return thread ? { space, thread: target } : { space };
     }
-    const known = this.state.getDm(target);
+    const known = this.dmSpaces.get(target);
     if (known) return { space: known };
     if (USER_NAME.test(target)) {
       try {
         const dm = await this.api("GET", `${CHAT_API}/spaces:findDirectMessage?name=${encodeURIComponent(target)}`);
         if (typeof dm?.name === "string" && SPACE_NAME.test(dm.name)) {
-          await this.state.setDm(target, dm.name).catch(() => {});
+          this.dmSpaces.set(target, dm.name);
           return { space: dm.name };
         }
       } catch (err: any) {

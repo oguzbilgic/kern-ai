@@ -600,7 +600,6 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
       credentialsPath: resolveCredentialsPath(process.env),
       pairing,
       maxEventAgeSec: parseMaxEventAge(process.env.GOOGLE_CHAT_MAX_EVENT_AGE),
-      stateFile: join(agentDir, ".kern", "google-chat.json"),
     });
     // start() is non-blocking: config errors set status "error"; the pull
     // loop retries transient failures and reports via status/statusDetail.

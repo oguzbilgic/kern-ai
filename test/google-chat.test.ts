@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, chmod } from "fs/promises";
+import { mkdtemp, mkdir, writeFile, chmod } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { generateKeyPairSync, createVerify } from "crypto";
@@ -12,7 +12,6 @@ import {
   mdToGoogleChat,
   parseMaxEventAge,
   resolveCredentialsPath,
-  RESTART_TEXT,
   SPACE_ERROR_TEXT,
   isSafeResourceName,
   cleanLabel,
@@ -80,7 +79,6 @@ interface Call { method: string; url: string; body: any; signal?: AbortSignal }
 async function setup(opts: {
   paired?: boolean;
   hasAnyPaired?: boolean;
-  stateFile?: string;
   reply?: (msg: IncomingMessage) => Promise<string> | string;
   chatResponses?: Array<{ status: number; body?: string; networkError?: boolean }>;
   media?: Record<string, { body: Buffer; headers?: Record<string, string>; gate?: Promise<void> }>;
@@ -91,7 +89,6 @@ async function setup(opts: {
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "kern-gchat-"));
   await mkdir(join(dir, ".kern"), { recursive: true });
-  const stateFile = opts.stateFile ?? join(dir, "google-chat.json");
   const pairing = new PairingManager(dir);
   await pairing.load();
   if (opts.hasAnyPaired !== false && opts.paired !== false) {
@@ -140,7 +137,6 @@ async function setup(opts: {
     subscription: SUB,
     credentialsPath: "",
     pairing,
-    stateFile,
     fetchImpl,
     tokenSource: { getToken: async () => "test-token" },
     now: () => NOW,
@@ -157,7 +153,7 @@ async function setup(opts: {
   const acks = () => calls.filter((c) => c.url.endsWith(":acknowledge")).flatMap((c) => c.body.ackIds);
   const posts = () => calls.filter((c) => c.url.includes("chat.googleapis.com") && c.url.includes("/messages") && c.method === "POST");
   const indexOf = (pred: (c: Call) => boolean) => calls.findIndex(pred);
-  return { gc, pairing, calls, sleeps, delivered, acks, posts, stateFile, indexOf, onMessage: async (msg: IncomingMessage) => {
+  return { gc, pairing, calls, sleeps, delivered, acks, posts, indexOf, onMessage: async (msg: IncomingMessage) => {
     delivered.push(msg);
     return opts.reply ? opts.reply(msg) : "hi there";
   } };
@@ -416,45 +412,6 @@ test("the same Chat message published twice under different Pub/Sub IDs runs onc
   await t.gc.idle();
   await t.gc.handleReceived(received(raw, "a2", "ps-B"));
   assert.equal(t.delivered.length, 1);
-});
-
-test("dedupe survives a restart (new instance, same state file)", async () => {
-  const first = await setup();
-  const raw = addonMessage({ name: "spaces/DM1/messages/persist" });
-  await first.gc.handleReceived(received(raw));
-  await first.gc.idle();
-  const second = await setup({ stateFile: first.stateFile });
-  await second.gc.handleReceived(received(raw, "ack-again"));
-  assert.equal(second.delivered.length, 0);
-  assert.deepEqual(second.acks(), ["ack-again"]);
-});
-
-test("message in flight when kern stopped: redelivery gets a resend notice, not a second turn", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "kern-gchat-"));
-  const stateFile = join(dir, "google-chat.json");
-  await writeFile(stateFile, JSON.stringify({ version: 1, inflight: ["spaces/DM1/messages/crash"], done: [], dms: {} }));
-  const t = await setup({ stateFile });
-  await t.gc.handleReceived(received(addonMessage({ name: "spaces/DM1/messages/crash" }), "ack-crash"));
-  await t.gc.idle();
-  assert.equal(t.delivered.length, 0);
-  assert.equal(t.posts()[0].body.text, RESTART_TEXT);
-  assert.deepEqual(t.acks(), ["ack-crash"]);
-  const saved = JSON.parse(await readFile(stateFile, "utf-8"));
-  assert.deepEqual(saved.inflight, []);
-  assert.ok(saved.done.includes("spaces/DM1/messages/crash"));
-});
-
-test("the in-flight marker is persisted before the agent sees the message", async () => {
-  let savedAtHandoff: any = null;
-  const t = await setup({
-    reply: async () => {
-      savedAtHandoff = JSON.parse(await readFile(t.stateFile, "utf-8"));
-      return "ok";
-    },
-  });
-  await t.gc.handleReceived(received(addonMessage({ name: "spaces/DM1/messages/mark" })));
-  await t.gc.idle();
-  assert.ok(savedAtHandoff.inflight.includes("spaces/DM1/messages/mark"));
 });
 
 test("/restart is acked before the handoff so it can never repeat", async () => {
@@ -804,23 +761,6 @@ test("the lease is extended on receipt, before the turn even starts, using the n
   assert.ok(t.acks().includes("ack-new"));
 });
 
-test("a crash-resend notice stays under the lease until its POST settles and isn't acked before retrying", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "kern-gchat-"));
-  const stateFile = join(dir, "google-chat.json");
-  await writeFile(stateFile, JSON.stringify({ version: 1, inflight: ["spaces/DM1/messages/old-crash"], done: [], dms: {} }));
-  const t = await setup({ stateFile, chatResponses: [{ status: 503 }, { status: 200 }] });
-  await captureLogs(async () => {
-    await t.gc.handleReceived(received(addonMessage({ name: "spaces/DM1/messages/old-crash", eventTime: new Date(NOW - 16 * 60_000).toISOString() }), "ack-crash-2"));
-    await t.gc.idle();
-  });
-  assert.equal(t.posts().length, 2);
-  assert.equal(t.posts()[0]?.body.text, RESTART_TEXT);
-  const post = t.indexOf((c) => c.url.includes("/messages") && c.method === "POST");
-  const ack = t.indexOf((c) => c.url.endsWith(":acknowledge"));
-  assert.ok(post >= 0 && ack > post);
-  assert.deepEqual(t.acks(), ["ack-crash-2"]);
-});
-
 test("a pairing notice never blocks the pull loop, even when the space's writes are stalled", async () => {
   const stall = deferred<void>();
   const t = await setup({ chatGate: stall.promise, hasAnyPaired: true, paired: false });
@@ -915,26 +855,12 @@ test("sendToUser refuses malformed space and thread names", async () => {
 
 test("a message name that isn't Google's shape is not used as the dedupe key", async () => {
   const t = await setup();
-  await t.gc.handleReceived(received(addonMessage({ name: "spaces/DM1/messages/../x" }), "ack-badname"));
+  const bad = addonMessage({ name: "spaces/DM1/messages/../x" });
+  await t.gc.handleReceived(received(bad, "ack-bad-1", "ps-1"));
   await t.gc.idle();
-  assert.equal(t.delivered.length, 1);
-  const saved = JSON.parse(await readFile(t.stateFile, "utf8"));
-  assert.ok(!saved.done.some((k: string) => k.includes("..")));
-});
-
-test("corrupt state file falls back to the .bak copy, so dedupe survives a torn write", async () => {
-  const first = await setup();
-  const raw = addonMessage({ name: "spaces/DM1/messages/bak" });
-  await first.gc.handleReceived(received(raw));
-  await first.gc.idle();
-  // One more save so the copy with the key is also in .bak.
-  await first.gc.handleReceived(received(addonMessage({ name: "spaces/DM1/messages/other" })));
-  await first.gc.idle();
-  await writeFile(first.stateFile, '{"version":1,"done":["spaces/DM1/mess');
-  const { result: second } = await captureLogs(() => setup({ stateFile: first.stateFile }));
-  await second.gc.handleReceived(received(raw, "ack-dup"));
-  assert.equal(second.delivered.length, 0);
-  assert.deepEqual(second.acks(), ["ack-dup"]);
+  await t.gc.handleReceived(received(bad, "ack-bad-2", "ps-2"));
+  await t.gc.idle();
+  assert.equal(t.delivered.length, 2);
 });
 
 test("chunkForGoogleChat preserves leading indentation on the line after a split", () => {
@@ -944,32 +870,6 @@ test("chunkForGoogleChat preserves leading indentation on the line after a split
   for (let i = 1; i < chunks.length; i++) {
     assert.match(chunks[i], /^```\n    line_/);
   }
-});
-
-test("failed markInflight aborts turn without handoff or ack so Pub/Sub can redeliver", async () => {
-  const t = await setup();
-  await writeFile(t.stateFile + "-blocker", "x");
-  const gcFail = new GoogleChatInterface({
-    subscription: SUB,
-    credentialsPath: "",
-    pairing: t.pairing,
-    stateFile: join(t.stateFile + "-blocker", "nested.json"),
-    fetchImpl: async (url: any, init: any) => {
-      t.calls.push({ method: init?.method || "GET", url: String(url), body: init?.body ? JSON.parse(init.body) : undefined, signal: init?.signal });
-      return new Response("{}", { status: 200 });
-    },
-    tokenSource: { getToken: async () => "test-token" },
-    now: () => NOW,
-    sleep: async () => {},
-  });
-  const deliveredFail: IncomingMessage[] = [];
-  await gcFail.init(async (m) => { deliveredFail.push(m); return "ok"; });
-  await captureLogs(async () => {
-    await gcFail.handleReceived(received(addonMessage({ text: "must not run" }), "ack-fail-save"));
-    await gcFail.idle();
-  });
-  assert.equal(deliveredFail.length, 0);
-  assert.ok(!t.acks().includes("ack-fail-save"));
 });
 
 test("pull loop: a 403 is retried after 5 minutes instead of stopping; stop() ends the loop", async () => {

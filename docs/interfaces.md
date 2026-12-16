@@ -42,7 +42,7 @@ The agent sees who's talking, from which channel, and when — and adapts behavi
 | `matrix` | `matrix:<roomId>` | `src/interfaces/matrix.ts` | Matrix user |
 | `nostr` | `nostr:<npub>` | `src/interfaces/nostr.ts` | Nostr DM sender |
 | `irc` | `irc:<host>/<target>` | `src/interfaces/irc.ts` | IRC user (DM or channel) |
-| `googlechat` | `googlechat:<space>` or `googlechat:<space>/threads/<id>` | `src/interfaces/google-chat.ts` | Allowlisted Google Chat user (DM or @mention in a space) |
+| `googlechat` | `googlechat:<space>` or `googlechat:<space>/threads/<id>` | `src/interfaces/google-chat.ts` | Google Chat user (DM or @mention in a space) |
 | `cli` | `cli` | `src/interfaces/cli.ts` | CLI invocation |
 | `web` | `web` | HTTP POST to `/message` | Web UI user |
 | `tui` | `tui` | HTTP POST to `/message` | TUI client |
@@ -125,7 +125,7 @@ How each interface populates the internal message fields and SSE events:
 | matrix | `event.sender` (mxid) | `roomId` | `matrix:<roomId>` | `matrix` |
 | nostr | sender `npub` | sender `npub` | `nostr:<npub>` | `nostr` |
 | irc | `irc:<host>/<account>` or `irc:<host>/~<nick>` | `<host>/<nick-or-channel>` | `irc:<host>/<nick-or-channel>` | `irc` |
-| googlechat | sender email (lowercased), or `users/<id>` if the event has no email | `spaces/<id>`, or `spaces/<id>/threads/<id>` in named spaces | `googlechat:<chatId>` | `googlechat` |
+| googlechat | `users/<id>` | `spaces/<id>`, or `spaces/<id>/threads/<id>` in named spaces | `googlechat:<chatId>` | `googlechat` |
 | cli | `"cli"` | `"cli"` | `"terminal"` | `cli` |
 | tui | `"tui"` | — | `"tui"` | `tui` |
 | web | `"tui"` | — | `"web"` | `web` |
@@ -425,7 +425,7 @@ This depends on the server supporting `account-tag` (Ergo, Solanum/Libera, InspI
 
 A Google Chat app that receives events from a Cloud Pub/Sub **pull** subscription and replies through the Chat API. Every connection is outbound HTTPS, so it works on a host with no inbound network access: no webhook, no public URL.
 
-- Interface: `googlechat`, channel: `googlechat:spaces/<id>` (DMs, group chats) or `googlechat:spaces/<id>/threads/<id>` (named spaces), user: sender email or `users/<id>`
+- Interface: `googlechat`, channel: `googlechat:spaces/<id>` (DMs, group chats) or `googlechat:spaces/<id>/threads/<id>` (named spaces), user: `users/<id>`
 
 ### Setup
 
@@ -489,7 +489,7 @@ docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
 - **Long replies** are split at 4,000 characters on line or word boundaries (code fences are closed and reopened across a split) and posted about one per second, which is Chat's write limit per space. `429` and `5xx` responses are retried with backoff.
 - **Attachments**: files uploaded in Chat are downloaded (up to 50 MB) and passed to the media pipeline. Files shared from Google Drive can't be fetched with app credentials; the agent sees `[attachment: <name> (Drive file, not downloaded)]`.
 - **Added to or removed from a space** is logged; nothing is posted.
-- **Delivery**: each Pub/Sub message is acknowledged only after the reply is posted, and its lease is extended while it waits in the queue and while the turn runs. Duplicates (redeliveries, or the same Chat message published twice) are dropped using the Chat message name, remembered in `.kern/google-chat.json` across restarts. If kern stops mid-turn, the redelivered message gets "I restarted while handling this message, so I didn't finish it. Please send it again." instead of a second run. `/restart` is acknowledged before it runs, so a redelivery can't repeat it. If posting a reply fails with a network error, a timeout, `429` or `5xx`, kern retries for about two and a half minutes (holding the lease) before giving up, logging it and acknowledging the message.
+- **Delivery**: each Pub/Sub message is acknowledged only after the reply is posted, and its lease is extended while it waits in the queue and while the turn runs. In-process duplicates (redeliveries, or the same Chat message published twice) are dropped using the Chat message name (last 2,000 kept in memory). `/restart` is acknowledged before it runs, so a redelivery can't repeat it. If posting a reply fails with a network error, a timeout, `429` or `5xx`, kern retries for about two and a half minutes (holding the lease) before giving up, logging it and acknowledging the message.
 - **Backlog**: events older than `GOOGLE_CHAT_MAX_EVENT_AGE` (15 minutes by default) are dropped, so an agent that was down for a day doesn't answer old messages.
 - **`message` tool**: `interface: "googlechat"` with a paired `users/<id>` (resolved via pairing `chatId`, DM cache, or `spaces:findDirectMessage`), a `spaces/<id>`, or a `spaces/<id>/threads/<id>`.
 - **Errors**: if a turn fails, a DM gets the error text and a space gets only "Something went wrong while handling that message." (a space can include people outside the DM). A `401`, `403` or `404` on pull is retried every 5 minutes and `kern status` shows the error; check the subscription name and the Subscriber role. Other errors retry with backoff, and every request has a timeout.
