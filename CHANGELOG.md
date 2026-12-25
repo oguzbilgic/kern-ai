@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.46.0 (2026-12-25)
 
 ### Features
 - **Google Chat user mode & tool** ([#451](https://github.com/oguzbilgic/kern-ai/pull/451)) — adds `authorized_user` OAuth mode via Workspace Events API (`GOOGLE_CHAT_EVENTS_TOPIC`) for all-space message delivery (paired senders only in spaces), auto-renewing/reactivating subscriptions, plus a `googlechat` tool (`spaces`, `history`, `get`, `react`, `unreact`, `members`, `createSpace`, `addMember`, `upload`, `raw`).
