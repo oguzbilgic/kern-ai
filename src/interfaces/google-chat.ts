@@ -40,10 +40,8 @@ const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 
 /** User mode: one Events API subscription covers every space the user is a member of. */
 export const ALL_SPACES_TARGET = "//chat.googleapis.com/spaces/-";
-export const USER_EVENT_TYPES = [
-  "google.workspace.chat.message.v1.created",
-  "google.workspace.chat.message.v1.batchCreated",
-];
+export const USER_EVENT_TYPES = ["google.workspace.chat.message.v1.created"];
+const BATCH_CREATED = "google.workspace.chat.message.v1.batchCreated";
 /** Renew when less than this is left. Subscriptions without resource data last up to 7 days. */
 const RENEW_BEFORE_MS = 2 * 24 * 3600_000;
 const RENEW_CHECK_MS = 12 * 3600_000;
@@ -371,6 +369,7 @@ export class GoogleChatInterface implements Interface {
   private running = false;
   private abort: AbortController | null = null;
   private inflight = new Map<string, InflightEntry>();
+  private ackPending = new Map<string, number>();
   private turns = new Set<Promise<void>>();
   private spaceWrite = new Map<string, Promise<void>>();
   private lastWrite = new Map<string, number>();
@@ -389,7 +388,8 @@ export class GoogleChatInterface implements Interface {
   private userMode = false;
   private selfId: string | null = null;
   private spaceTypes = new Map<string, string>();
-  private renewTimer: ReturnType<typeof setInterval> | null = null;
+  private renewTimer: ReturnType<typeof setTimeout> | null = null;
+  private eventsError = false;
 
   constructor(opts: GoogleChatOptions) {
     this.opts = opts;
@@ -414,11 +414,7 @@ export class GoogleChatInterface implements Interface {
     if (!(await this.init(onMessage))) return;
     this.running = true;
     setGoogleChatClient(this);
-    if (this.userMode) {
-      await this.ensureEventsSubscription();
-      this.renewTimer = setInterval(() => { this.ensureEventsSubscription().catch(() => {}); }, RENEW_CHECK_MS);
-      this.renewTimer.unref?.();
-    }
+    if (this.userMode) this.scheduleEventsCheck(await this.ensureEventsSubscription());
     this.pullLoop().catch((err) => {
       log.error("googlechat", `pull loop crashed: ${err?.message || err}`);
       this._status = "error";
@@ -429,7 +425,7 @@ export class GoogleChatInterface implements Interface {
   async stop(): Promise<void> {
     this.running = false;
     this.abort?.abort();
-    if (this.renewTimer) clearInterval(this.renewTimer);
+    if (this.renewTimer) clearTimeout(this.renewTimer);
     this.renewTimer = null;
     setGoogleChatClient(null);
     for (const entry of this.inflight.values()) if (entry.lease) clearInterval(entry.lease);
@@ -534,12 +530,26 @@ export class GoogleChatInterface implements Interface {
   }
 
   private async ack(ackIds: string[]): Promise<boolean> {
+    const ready = ackIds.filter((id) => {
+      const pending = this.ackPending.get(id);
+      if (!pending) return true;
+      if (pending > 1) {
+        this.ackPending.set(id, pending - 1);
+        return false;
+      }
+      this.ackPending.delete(id);
+      return true;
+    });
+    return this.sendAck(ready);
+  }
+
+  private async sendAck(ackIds: string[]): Promise<boolean> {
     if (ackIds.length === 0) return true;
     try {
       await this.pubsub("acknowledge", { ackIds });
       return true;
     } catch (err: any) {
-      if (ackIds.length > 1) return this.ack(ackIds.slice(-1));
+      if (ackIds.length > 1) return this.sendAck(ackIds.slice(-1));
       log.warn("googlechat", `ack failed: ${err?.message || err}`);
       return false;
     }
@@ -554,9 +564,11 @@ export class GoogleChatInterface implements Interface {
       this.abort = new AbortController();
       try {
         const res = await this.pubsub("pull", { maxMessages: 10 }, this.abort.signal);
-        if (this._status !== "connected") log("googlechat", `connected to ${this.opts.subscription}`);
-        this._status = "connected";
-        this._statusDetail = undefined;
+        if (!this.eventsError) {
+          if (this._status !== "connected") log("googlechat", `connected to ${this.opts.subscription}`);
+          this._status = "connected";
+          this._statusDetail = undefined;
+        }
         backoff = 1000;
         const received: ReceivedMessage[] = Array.isArray(res.receivedMessages) ? res.receivedMessages : [];
         for (const rm of received) {
@@ -589,6 +601,7 @@ export class GoogleChatInterface implements Interface {
    */
   async handleReceived(rm: ReceivedMessage): Promise<void> {
     const ackId = rm.ackId;
+    if (this.ackPending.has(ackId)) return;
     const ceType = rm.message?.attributes?.["ce-type"];
     if (ceType) return this.handleWorkspaceEvent(rm, ceType);
     let raw: any;
@@ -611,7 +624,7 @@ export class GoogleChatInterface implements Interface {
    */
   private async handleWorkspaceEvent(rm: ReceivedMessage, ceType: string): Promise<void> {
     const ackId = rm.ackId;
-    if (!this.userMode || !USER_EVENT_TYPES.includes(ceType)) {
+    if (!this.userMode || (!USER_EVENT_TYPES.includes(ceType) && ceType !== BATCH_CREATED)) {
       log.debug("googlechat", `ignoring workspace event ${ceType}`);
       await this.ack([ackId]);
       return;
@@ -624,7 +637,7 @@ export class GoogleChatInterface implements Interface {
       await this.ack([ackId]);
       return;
     }
-    const items: any[] = ceType.endsWith(".batchCreated") ? (Array.isArray(data?.messages) ? data.messages : []) : [data];
+    const items: any[] = ceType === BATCH_CREATED ? (Array.isArray(data?.messages) ? data.messages : []) : [data];
     const names = items
       .map((it) => it?.message?.name)
       .filter((n): n is string => typeof n === "string" && MESSAGE_NAME.test(n));
@@ -634,7 +647,7 @@ export class GoogleChatInterface implements Interface {
     }
     const events: Array<{ key: string; ev: ChatEvent }> = [];
     const liveEntries: InflightEntry[] = [];
-    for (const name of names) {
+    for (const name of new Set(names)) {
       if (this.done.has(name)) continue;
       const live = this.inflight.get(name);
       if (live) {
@@ -665,20 +678,32 @@ export class GoogleChatInterface implements Interface {
       });
       events.push({ key: name, ev });
     }
-    for (const live of liveEntries) {
-      if (!live.acked) {
-        live.ackIds.push(ackId);
-        this.pubsub("modifyAckDeadline", { ackIds: [ackId], ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch(() => {});
-      }
-    }
-    if (events.length === 0) {
-      if (liveEntries.length === 0) await this.ack([ackId]);
+    // A live turn may have finished while we fetched the rest of the batch.
+    const pending = liveEntries.filter((live) => !live.acked);
+    const count = pending.length + events.length;
+    if (count === 0) {
+      await this.ack([ackId]);
       return;
     }
-    // Only process (and ack the shared ackId) after every message in the batch
-    // has been fetched, so a transient fetch failure leaves the batch unacked.
-    for (const item of events) {
-      await this.processEvent(item.ev, item.key, ackId);
+    if (this.ackPending.has(ackId)) return;
+    if (count > 1) this.ackPending.set(ackId, count);
+    for (const live of pending) {
+      if (!live.ackIds.includes(ackId)) live.ackIds.push(ackId);
+    }
+    if (pending.length) {
+      this.pubsub("modifyAckDeadline", { ackIds: [ackId], ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch(() => {});
+    }
+    // Only dispatch after every fetch succeeds and the shared ack is registered.
+    try {
+      for (const item of events) {
+        await this.processEvent(item.ev, item.key, ackId);
+      }
+    } catch (err) {
+      for (const entry of this.inflight.values()) {
+        entry.ackIds = entry.ackIds.filter((id) => id !== ackId);
+      }
+      this.ackPending.delete(ackId);
+      throw err;
     }
   }
 
@@ -694,6 +719,7 @@ export class GoogleChatInterface implements Interface {
         return res.spaceType;
       }
     } catch (err: any) {
+      if (isTransient(err)) throw err;
       log.warn("googlechat", `cannot read ${space}: ${err?.message || err}`);
     }
     return undefined;
@@ -707,7 +733,7 @@ export class GoogleChatInterface implements Interface {
     const live = this.inflight.get(key);
     if (live) {
       if (live.acked) await this.ack([ackId]);
-      else {
+      else if (!live.ackIds.includes(ackId)) {
         live.ackIds.push(ackId);
         this.pubsub("modifyAckDeadline", { ackIds: [ackId], ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch(() => {});
       }
@@ -894,10 +920,14 @@ export class GoogleChatInterface implements Interface {
       // consistent with what onMessage receives — "/restart" carrying an
       // attachment is not a clean restart command and must not be acked as one.
       if (/^[/!]restart$/.test(text.trim())) {
-        let acked = await this.ack(entry.ackIds);
+        const acknowledge = async () => {
+          if (entry.ackIds.length === 0 || entry.ackIds.some((id) => (this.ackPending.get(id) ?? 0) > 1)) return false;
+          return this.sendAck(entry.ackIds);
+        };
+        let acked = await acknowledge();
         for (let attempt = 0; !acked && attempt < 3; attempt++) {
           await this.sleep(Math.min(1000 * 2 ** attempt, 5000));
-          acked = await this.ack(entry.ackIds);
+          acked = await acknowledge();
         }
         if (!acked) {
           log.warn("googlechat", "skipping /restart because Pub/Sub acknowledge failed");
@@ -905,6 +935,7 @@ export class GoogleChatInterface implements Interface {
             .catch((err) => log.warn("googlechat", `restart failure notice lost: ${err?.message || err}`));
           return;
         }
+        for (const id of entry.ackIds) this.ackPending.delete(id);
         entry.acked = true;
       }
 
@@ -966,6 +997,19 @@ export class GoogleChatInterface implements Interface {
 
   // --- User mode: Events API subscription ----------------------------------
 
+  private async waitForOperation(op: any): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      if (op?.error) throw new Error(op.error.message || "Events operation failed");
+      if (op?.done === true) return;
+      if (typeof op?.name !== "string" || !/^operations\/[A-Za-z0-9_-]+$/.test(op.name)) {
+        throw new Error("invalid Events operation");
+      }
+      if (attempt === 5) throw new Error(`Events operation ${op.name} did not finish`);
+      await this.sleep(1000);
+      op = await this.api("GET", `${EVENTS_API}/${op.name}`);
+    }
+  }
+
   private scheduleEventsCheck(ok: boolean): void {
     if (!this.running || !this.userMode) return;
     if (this.renewTimer) clearTimeout(this.renewTimer);
@@ -987,34 +1031,46 @@ export class GoogleChatInterface implements Interface {
     try {
       const filter = `event_types:"${USER_EVENT_TYPES[0]}" AND target_resource="${ALL_SPACES_TARGET}"`;
       const list = await this.api("GET", `${EVENTS_API}/subscriptions?filter=${encodeURIComponent(filter)}`);
-      const subs: any[] = (Array.isArray(list?.subscriptions) ? list.subscriptions : [])
-        .filter((s: any) => s?.notificationEndpoint?.pubsubTopic === this.opts.eventsTopic);
-      const sub = subs.find((s: any) => s?.state === "ACTIVE") || subs[0];
+      const subs: any[] = Array.isArray(list?.subscriptions) ? list.subscriptions : [];
+      const sub = subs.find((s) => s?.state === "ACTIVE") || subs[0];
       if (!sub) {
-        await this.api("POST", `${EVENTS_API}/subscriptions`, {
+        const op = await this.api("POST", `${EVENTS_API}/subscriptions`, {
           targetResource: ALL_SPACES_TARGET,
           eventTypes: USER_EVENT_TYPES,
           notificationEndpoint: { pubsubTopic: this.opts.eventsTopic },
           payloadOptions: { includeResource: false },
         });
+        await this.waitForOperation(op);
         log("googlechat", `created Events subscription for all spaces → ${this.opts.eventsTopic}`);
-        return true;
+      } else {
+        const topic = sub.notificationEndpoint?.pubsubTopic;
+        if (topic !== this.opts.eventsTopic) {
+          throw new Error(`${sub.name} publishes to ${topic}; set GOOGLE_CHAT_EVENTS_TOPIC to that topic or delete the old subscription`);
+        }
+        if (sub.payloadOptions?.includeResource) {
+          throw new Error(`${sub.name} has includeResource enabled (4h max TTL); delete the old subscription so kern can recreate it`);
+        }
+        if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) {
+          throw new Error("invalid Events subscription name");
+        }
+        const expires = Date.parse(sub.expireTime || "");
+        if (sub.state === "SUSPENDED") {
+          const op = await this.api("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
+          await this.waitForOperation(op);
+          log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
+        }
+        if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
+          // ttl 0 = the longest the API allows.
+          const op = await this.api("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
+          await this.waitForOperation(op);
+          log("googlechat", `renewed Events subscription ${sub.name}`);
+        }
       }
-      if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) return true;
-      if (sub.state === "SUSPENDED") {
-        await this.api("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
-        log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
-        return true;
-      }
-      const expires = Date.parse(sub.expireTime || "");
-      if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
-        // ttl 0 = the longest the API allows.
-        await this.api("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
-        log("googlechat", `renewed Events subscription ${sub.name}`);
-      }
+      this.eventsError = false;
       return true;
     } catch (err: any) {
       log.error("googlechat", `Events subscription check failed (retrying in 5 minutes): ${err?.message || err}`);
+      this.eventsError = true;
       this._status = "error";
       this._statusDetail = `Events subscription: ${err?.message || err}`;
       return false;
@@ -1042,13 +1098,18 @@ export class GoogleChatInterface implements Interface {
     if (!SPACE_NAME.test(space)) throw new Error("space must look like spaces/<id>");
     if (!this.tokens) throw new Error("Google Chat is not connected");
     const token = await this.tokens.getToken();
-    const form = new FormData();
-    form.append("metadata", new Blob([JSON.stringify({ filename })], { type: "application/json" }));
-    form.append("file", new Blob([new Uint8Array(data)], { type: contentType }), filename);
+    const boundary = randomUUID();
+    const mime = /^[\w.+-]+\/[\w.+-]+$/.test(contentType) ? contentType : "application/octet-stream";
+    const media = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ filename })}\r\n`),
+      Buffer.from(`--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`),
+      data,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
     const res = await this.fetchImpl(`${CHAT_UPLOAD_API}/${space}/attachments:upload?uploadType=multipart`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: media,
       signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS),
     });
     const out = await res.text();

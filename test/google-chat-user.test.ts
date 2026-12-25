@@ -6,7 +6,6 @@ import { join } from "path";
 import {
   GoogleChatInterface,
   ALL_SPACES_TARGET,
-  USER_EVENT_TYPES,
 } from "../src/interfaces/google-chat.ts";
 import { loadGoogleCredentials, RefreshTokenSource } from "../src/interfaces/google-auth.ts";
 import { googleChatTool, setGoogleChatClient } from "../src/plugins/googlechat/tools.ts";
@@ -48,8 +47,10 @@ async function setup(opts: {
   messages?: Record<string, any>;
   spaces?: Record<string, string>;
   subscriptions?: any[];
+  operation?: any;
+  spaceStatus?: number;
   pairUsers?: string[];
-  reply?: (m: IncomingMessage) => string;
+  reply?: (m: IncomingMessage) => string | Promise<string>;
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "kern-gchat-user-"));
   await mkdir(join(dir, ".kern"), { recursive: true });
@@ -65,6 +66,9 @@ async function setup(opts: {
     calls.push({ method, url, body });
     if (url.endsWith(":acknowledge") || url.endsWith(":modifyAckDeadline")) return new Response("{}", { status: 200 });
     if (url.includes("workspaceevents.googleapis.com")) {
+      if (url.endsWith("/operations/x")) {
+        return Response.json(opts.operation ?? { name: "operations/x", done: true, response: { name: "subscriptions/s1" } });
+      }
       if (method === "GET") return new Response(JSON.stringify({ subscriptions: opts.subscriptions ?? [] }), { status: 200 });
       return new Response(JSON.stringify({ name: "operations/x", done: false }), { status: 200 });
     }
@@ -74,6 +78,7 @@ async function setup(opts: {
       return msg ? new Response(JSON.stringify(msg), { status: 200 }) : new Response("{}", { status: 404 });
     }
     if (m && method === "GET" && !m[2] && !m[3]) {
+      if (opts.spaceStatus) return new Response("{}", { status: opts.spaceStatus });
       return new Response(JSON.stringify({ name: m[1], spaceType: opts.spaces?.[m[1]] ?? "SPACE" }), { status: 200 });
     }
     if (m && method === "POST" && m[3]) {
@@ -243,6 +248,38 @@ test("batchCreated delivers each message once", async () => {
   assert.deepEqual(delivered.map((d) => d.text), ["one", "two"]);
 });
 
+test("batchCreated waits for the slow sibling before acking, including an in-flight redelivery", async () => {
+  const slow = msg("spaces/ROOM1", "slow", ALICE, "wait");
+  const ignored = msg("spaces/ROOM1", "ignored", BOB, "ignore");
+  let finish!: () => void;
+  const wait = new Promise<string>((resolve) => { finish = () => resolve("done"); });
+  const { gc, delivered, acks } = await setup({
+    messages: { [slow.name]: slow, [ignored.name]: ignored },
+    reply: () => wait,
+  });
+  const data = { messages: [{ message: { name: slow.name } }, { message: { name: ignored.name } }] };
+  const batch = wsEvent("google.workspace.chat.message.v1.batchCreated", data, "ack-batch");
+  await gc.handleReceived(batch);
+  await gc.handleReceived(batch);
+  await gc.handleReceived(wsEvent("google.workspace.chat.message.v1.batchCreated", data, "ack-new"));
+  assert.deepEqual(acks(), []);
+  finish();
+  await gc.idle();
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(acks().sort(), ["ack-batch", "ack-new"]);
+});
+
+test("transient space lookup failures leave the delivery unacked", async () => {
+  const m = msg("spaces/DM1", "retry", ALICE, "hello");
+  for (const spaceStatus of [429, 503]) {
+    const { gc, delivered, acks } = await setup({ messages: { [m.name]: m }, spaceStatus });
+    await assert.rejects(gc.handleReceived(created(m.name)), new RegExp(String(spaceStatus)));
+    await gc.idle();
+    assert.equal(delivered.length, 0);
+    assert.deepEqual(acks(), []);
+  }
+});
+
 test("the same message delivered twice runs once", async () => {
   const m = msg("spaces/ROOM1", "dup", ALICE, "once please");
   const { gc, delivered } = await setup({ messages: { [m.name]: m } });
@@ -275,11 +312,12 @@ test("app-format events are still handled in user mode (no @mention gate)", asyn
 
 test("ensureEventsSubscription creates one all-spaces subscription without resource data", async () => {
   const { gc, calls } = await setup({ subscriptions: [] });
-  await gc.ensureEventsSubscription();
+  assert.equal(await gc.ensureEventsSubscription(), true);
   const create = calls.find((c) => c.method === "POST" && c.url.endsWith("workspaceevents.googleapis.com/v1/subscriptions"));
   assert.ok(create);
   assert.equal(create!.body.targetResource, ALL_SPACES_TARGET);
-  assert.deepEqual(create!.body.eventTypes, USER_EVENT_TYPES);
+  assert.deepEqual(create!.body.eventTypes, ["google.workspace.chat.message.v1.created"]);
+  assert.ok(calls.some((c) => c.method === "GET" && c.url.endsWith("/v1/operations/x")));
   assert.equal(create!.body.notificationEndpoint.pubsubTopic, TOPIC);
   assert.equal(create!.body.payloadOptions.includeResource, false);
 });
@@ -295,6 +333,7 @@ test("ensureEventsSubscription renews one close to expiry, reactivates a suspend
   t = await setup({ subscriptions: [suspended] });
   await t.gc.ensureEventsSubscription();
   assert.ok(t.calls.find((c) => c.method === "POST" && c.url.endsWith("subscriptions/s1:reactivate")));
+  assert.ok(t.calls.find((c) => c.method === "PATCH" && c.url.includes("subscriptions/s1?updateMask=ttl")));
 
   const fresh = { ...soon, expireTime: new Date(NOW + 6 * 24 * 3600_000).toISOString() };
   t = await setup({ subscriptions: [fresh] });
@@ -302,11 +341,23 @@ test("ensureEventsSubscription renews one close to expiry, reactivates a suspend
   assert.equal(t.calls.filter((c) => c.url.includes("workspaceevents") && c.method !== "GET").length, 0);
 });
 
-test("a subscription to a different topic is not reused", async () => {
+test("a subscription to a different topic reports the conflict without creating a duplicate", async () => {
   const other = { name: "subscriptions/s9", state: "ACTIVE", expireTime: new Date(NOW + 6 * 86400_000).toISOString(), notificationEndpoint: { pubsubTopic: "projects/p/topics/other" } };
   const { gc, calls } = await setup({ subscriptions: [other] });
-  assert.equal(await gc.ensureEventsSubscription(), true);
-  assert.ok(calls.find((c) => c.method === "POST" && c.url.endsWith("/v1/subscriptions")));
+  assert.equal(await gc.ensureEventsSubscription(), false);
+  assert.match(gc.statusDetail || "", /projects\/p\/topics\/other.*GOOGLE_CHAT_EVENTS_TOPIC/);
+  assert.equal(calls.some((c) => c.method === "POST"), false);
+});
+
+test("ensureEventsSubscription reports failed or unfinished operations", async () => {
+  const failed = await setup({ operation: { name: "operations/x", done: true, error: { code: 7, message: "permission denied" } } });
+  assert.equal(await failed.gc.ensureEventsSubscription(), false);
+  assert.match(failed.gc.statusDetail || "", /permission denied/);
+
+  const pending = await setup({ operation: { name: "operations/x", done: false } });
+  assert.equal(await pending.gc.ensureEventsSubscription(), false);
+  assert.match(pending.gc.statusDetail || "", /did not finish/);
+  assert.equal(pending.calls.filter((c) => c.url.endsWith("/operations/x")).length, 5);
 });
 
 test("ensureEventsSubscription returns false on error so caller retries sooner", async () => {
@@ -366,6 +417,34 @@ test("googlechat tool: history, react and createSpace call the Chat API with val
   const bad: any = await run({ action: "history", space: "../../etc" });
   assert.match(bad.error, /space/);
   setGoogleChatClient(null);
+});
+
+test("uploadFile sends multipart/related metadata and binary media", async () => {
+  const data = Buffer.from([0, 255, 13, 10]);
+  const ref = { attachmentUploadToken: "token" };
+  const gc = new GoogleChatInterface({
+    subscription: SUB,
+    credentialsPath: "",
+    tokenSource: { getToken: async () => "user-token" },
+    fetchImpl: (async (input: any, init: any) => {
+      if (String(input).includes("attachments:upload?uploadType=multipart")) {
+        const type = new Headers(init.headers).get("Content-Type") || "";
+        assert.match(type, /^multipart\/related; boundary=[\w-]+$/);
+        const boundary = type.split("boundary=")[1];
+        assert.deepEqual(init.body, Buffer.concat([
+          Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{"filename":"test.bin"}\r\n`),
+          Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`),
+          data,
+          Buffer.from(`\r\n--${boundary}--\r\n`),
+        ]));
+        return Response.json({ attachmentDataRef: ref });
+      }
+      assert.deepEqual(JSON.parse(init.body).attachment, [{ attachmentDataRef: ref }]);
+      return Response.json({ name: "spaces/R/messages/out" });
+    }) as typeof fetch,
+  });
+  const result = await gc.uploadFile("spaces/R", "test.bin", data, "application/octet-stream");
+  assert.equal(result.name, "spaces/R/messages/out");
 });
 
 test("chatApi refuses paths outside the Chat API", async () => {

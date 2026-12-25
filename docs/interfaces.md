@@ -508,8 +508,8 @@ Events still arrive over Pub/Sub, outbound only, but they come from a [Google Wo
 
 Setup:
 
-1. In a Google Cloud project, enable the **Google Chat API**, **Google Workspace Events API** and **Cloud Pub/Sub API**, and create an OAuth client (type Desktop). Use an **Internal** consent screen if you can; an External app in Testing status gets refresh tokens that expire after 7 days.
-2. Create a Pub/Sub topic and a pull subscription for this agent alone, and grant the agent's user **Pub/Sub Subscriber** on the subscription. Use one topic per agent: it carries every message the user can see.
+1. In a billing-enabled Google Cloud project, enable the **Google Chat API** (configuring its App name, Avatar URL and Description), **Google Workspace Events API** and **Cloud Pub/Sub API**, and create an OAuth client (type Desktop). Use an **Internal** consent screen if you can; an External app in Testing status gets refresh tokens that expire after 7 days.
+2. In the same Google Cloud project as the OAuth client, create a Pub/Sub topic and a pull subscription for this agent alone. Grant `chat-api-push@system.gserviceaccount.com` **Pub/Sub Publisher** (`roles/pubsub.publisher`) on the topic, and the agent's user **Pub/Sub Subscriber** on the subscription. Use one topic per agent: it carries every message the user can see.
 3. Sign the user in once and keep the refresh token. Scopes: `chat.messages`, `chat.spaces`, `chat.memberships`, `chat.messages.reactions`, `pubsub`, and `openid` (kern reads the user's ID from it).
 4. Configure kern:
    ```
@@ -530,7 +530,9 @@ When the interface is running, the agent has a `googlechat` tool: `spaces`, `his
 
 ### Limitations
 
-- App mode: no outbound files or voice replies; text only from the agent. User mode can upload files with the `googlechat` tool.
+- In app mode, kern sends text replies only. User mode can upload files with the `googlechat` tool.
 - No dialogs, cards or slash-command registration (Pub/Sub apps are asynchronous).
 - App mode doesn't see space messages that don't mention it. User mode does (see above).
+- Display names aren't shown to the agent; it sees `users/<id>`. Record who people are in `USERS.md`.
+App mode doesn't see space messages that don't mention it. User mode does (see above).
 - Display names aren't shown to the agent; it sees `users/<id>`. Record who people are in `USERS.md`.
