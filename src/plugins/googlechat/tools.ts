@@ -102,7 +102,9 @@ export const googleChatTool = tool({
         case "unreact": {
           if (!input.message || !MESSAGE.test(input.message)) return { error: "message is required for unreact" };
           if (!input.emoji) return { error: "emoji is required for unreact" };
-          const filter = encodeURIComponent(`emoji.unicode = "${input.emoji.replace(/"/g, "")}" AND user.name = "${client.self ?? ""}"`);
+          if (!client.self) return { error: "unreact requires user mode" };
+          const escapedEmoji = input.emoji.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+          const filter = encodeURIComponent(`emoji.unicode = "${escapedEmoji}" AND user.name = "${client.self}"`);
           const res = await client.chatApi("GET", `${input.message}/reactions?filter=${filter}`);
           const mine = (res.reactions || []).filter((r: any) => typeof r?.name === "string");
           for (const r of mine) await client.chatApi("DELETE", r.name);

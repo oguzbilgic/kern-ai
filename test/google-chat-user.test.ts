@@ -305,8 +305,26 @@ test("ensureEventsSubscription renews one close to expiry, reactivates a suspend
 test("a subscription to a different topic is not reused", async () => {
   const other = { name: "subscriptions/s9", state: "ACTIVE", expireTime: new Date(NOW + 6 * 86400_000).toISOString(), notificationEndpoint: { pubsubTopic: "projects/p/topics/other" } };
   const { gc, calls } = await setup({ subscriptions: [other] });
-  await gc.ensureEventsSubscription();
+  assert.equal(await gc.ensureEventsSubscription(), true);
   assert.ok(calls.find((c) => c.method === "POST" && c.url.endsWith("/v1/subscriptions")));
+});
+
+test("ensureEventsSubscription returns false on error so caller retries sooner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kern-gchat-suberr-"));
+  await mkdir(join(dir, ".kern"), { recursive: true });
+  const gc = new GoogleChatInterface({
+    subscription: SUB,
+    credentialsPath: "",
+    eventsTopic: TOPIC,
+    fetchImpl: (async () => new Response("nope", { status: 503 })) as typeof fetch,
+    tokenSource: { getToken: async () => "user-token" },
+    userModeSelf: SELF,
+    now: () => NOW,
+    sleep: async () => {},
+  });
+  assert.equal(await gc.init(async () => ""), true);
+  assert.equal(await gc.ensureEventsSubscription(), false);
+  assert.equal(gc.status, "error");
 });
 
 // ---------------------------------------------------------------------------
@@ -354,4 +372,27 @@ test("chatApi refuses paths outside the Chat API", async () => {
   const { gc } = await setup();
   await assert.rejects(gc.chatApi("GET", "https://evil.example/x"), /Chat API v1 path/);
   await assert.rejects(gc.chatApi("GET", "spaces/../../oauth"), /Chat API v1 path/);
+});
+
+test("googlechat tool: unreact requires user mode and escapes filter characters", async () => {
+  setGoogleChatClient({ mode: "app", self: null, chatApi: async () => ({}) } as any);
+  const appRes: any = await run({ action: "unreact", message: "spaces/R/messages/1", emoji: "👀" });
+  assert.match(appRes.error, /user mode/);
+
+  let seenPath = "";
+  setGoogleChatClient({
+    mode: "user",
+    self: SELF,
+    chatApi: async (method: string, path: string) => {
+      if (method === "GET") {
+        seenPath = path;
+        return { reactions: [] };
+      }
+      return {};
+    },
+  } as any);
+  const okRes: any = await run({ action: "unreact", message: "spaces/R/messages/1", emoji: 'a\\"b' });
+  assert.equal(okRes.success, true);
+  assert.match(decodeURIComponent(seenPath), /emoji\.unicode = "a\\\\\\"b" AND user\.name = "users\/500"/);
+  setGoogleChatClient(null);
 });

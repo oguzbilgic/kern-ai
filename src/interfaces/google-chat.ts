@@ -47,6 +47,7 @@ export const USER_EVENT_TYPES = [
 /** Renew when less than this is left. Subscriptions without resource data last up to 7 days. */
 const RENEW_BEFORE_MS = 2 * 24 * 3600_000;
 const RENEW_CHECK_MS = 12 * 3600_000;
+const RENEW_RETRY_MS = 5 * 60_000;
 const SPACE_CACHE_MAX = 1000;
 
 /** Chat caps a whole message at 32,000 bytes. 4,000 chars is at most 16,000 bytes of UTF-8. */
@@ -631,14 +632,13 @@ export class GoogleChatInterface implements Interface {
       await this.ack([ackId]);
       return;
     }
-    let handedOff = false;
+    const events: Array<{ key: string; ev: ChatEvent }> = [];
+    const liveEntries: InflightEntry[] = [];
     for (const name of names) {
-      if (this.done.has(name) || this.inflight.has(name)) {
-        const live = this.inflight.get(name);
-        if (live && !live.acked) {
-          live.ackIds.push(ackId);
-          handedOff = true;
-        }
+      if (this.done.has(name)) continue;
+      const live = this.inflight.get(name);
+      if (live) {
+        if (!live.acked) liveEntries.push(live);
         continue;
       }
       let message: any;
@@ -650,7 +650,7 @@ export class GoogleChatInterface implements Interface {
           this.markDone(name);
           continue;
         }
-        // Transient: leave unacked so Pub/Sub redelivers.
+        // Transient: leave unacked so Pub/Sub redelivers the batch.
         log.warn("googlechat", `fetching ${name} failed, will retry on redelivery: ${err?.message || err}`);
         return;
       }
@@ -663,11 +663,23 @@ export class GoogleChatInterface implements Interface {
         space: { name: spaceName, spaceType },
         message,
       });
-      // A batch shares one ackId: it is acked when its first message settles.
-      await this.processEvent(ev, name, ackId);
-      handedOff = true;
+      events.push({ key: name, ev });
     }
-    if (!handedOff) await this.ack([ackId]);
+    for (const live of liveEntries) {
+      if (!live.acked) {
+        live.ackIds.push(ackId);
+        this.pubsub("modifyAckDeadline", { ackIds: [ackId], ackDeadlineSeconds: ACK_DEADLINE_SEC }).catch(() => {});
+      }
+    }
+    if (events.length === 0) {
+      if (liveEntries.length === 0) await this.ack([ackId]);
+      return;
+    }
+    // Only process (and ack the shared ackId) after every message in the batch
+    // has been fetched, so a transient fetch failure leaves the batch unacked.
+    for (const item of events) {
+      await this.processEvent(item.ev, item.key, ackId);
+    }
   }
 
   /** spaceType for a space (DIRECT_MESSAGE, GROUP_CHAT, SPACE), cached. */
@@ -954,13 +966,24 @@ export class GoogleChatInterface implements Interface {
 
   // --- User mode: Events API subscription ----------------------------------
 
+  private scheduleEventsCheck(ok: boolean): void {
+    if (!this.running || !this.userMode) return;
+    if (this.renewTimer) clearTimeout(this.renewTimer);
+    this.renewTimer = setTimeout(async () => {
+      const nextOk = await this.ensureEventsSubscription();
+      this.scheduleEventsCheck(nextOk);
+    }, ok ? RENEW_CHECK_MS : RENEW_RETRY_MS);
+    this.renewTimer.unref?.();
+  }
+
   /**
    * Make sure one active Events API subscription delivers new messages from
    * every space the user is in to `eventsTopic`: create it if missing,
    * reactivate it if suspended, extend it when it is close to expiring.
+   * Returns true on success so the caller can pick the next check delay.
    */
-  async ensureEventsSubscription(): Promise<void> {
-    if (!this.userMode || !this.opts.eventsTopic) return;
+  async ensureEventsSubscription(): Promise<boolean> {
+    if (!this.userMode || !this.opts.eventsTopic) return true;
     try {
       const filter = `event_types:"${USER_EVENT_TYPES[0]}" AND target_resource="${ALL_SPACES_TARGET}"`;
       const list = await this.api("GET", `${EVENTS_API}/subscriptions?filter=${encodeURIComponent(filter)}`);
@@ -975,13 +998,13 @@ export class GoogleChatInterface implements Interface {
           payloadOptions: { includeResource: false },
         });
         log("googlechat", `created Events subscription for all spaces → ${this.opts.eventsTopic}`);
-        return;
+        return true;
       }
-      if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) return;
+      if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) return true;
       if (sub.state === "SUSPENDED") {
         await this.api("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
         log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
-        return;
+        return true;
       }
       const expires = Date.parse(sub.expireTime || "");
       if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
@@ -989,10 +1012,12 @@ export class GoogleChatInterface implements Interface {
         await this.api("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
         log("googlechat", `renewed Events subscription ${sub.name}`);
       }
+      return true;
     } catch (err: any) {
-      log.error("googlechat", `Events subscription check failed: ${err?.message || err}`);
+      log.error("googlechat", `Events subscription check failed (retrying in 5 minutes): ${err?.message || err}`);
       this._status = "error";
       this._statusDetail = `Events subscription: ${err?.message || err}`;
+      return false;
     }
   }
 
