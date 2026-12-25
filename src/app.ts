@@ -598,6 +598,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     googleChatBot = new GoogleChatInterface({
       subscription: googleChatSubscription,
       credentialsPath: resolveCredentialsPath(process.env),
+      eventsTopic: process.env.GOOGLE_CHAT_EVENTS_TOPIC,
       pairing,
       maxEventAgeSec: parseMaxEventAge(process.env.GOOGLE_CHAT_MAX_EVENT_AGE),
     });

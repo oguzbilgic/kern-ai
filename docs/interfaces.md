@@ -494,9 +494,43 @@ docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
 - **`message` tool**: `interface: "googlechat"` with a paired `users/<id>` (resolved via pairing `chatId`, DM cache, or `spaces:findDirectMessage`), a `spaces/<id>`, or a `spaces/<id>/threads/<id>`.
 - **Errors**: if a turn fails, a DM gets the error text and a space gets only "Something went wrong while handling that message." (a space can include people outside the DM). A `401`, `403` or `404` on pull is retried every 5 minutes and `kern status` shows the error; check the subscription name and the Subscriber role. Other errors retry with backoff, and every request has a timeout.
 
+### User mode (the agent as a real Workspace user)
+
+Instead of a Chat app, the agent can sign in as its own Google Workspace user (for example `agent@example.com`), the same way it would for Gmail or Drive. It then hears every message in the spaces it belongs to, not just @mentions, and can react, read history, create spaces and upload files. Its messages appear as that user, with no "App" badge.
+
+kern switches to user mode when `GOOGLE_CHAT_CREDENTIALS` points at an `authorized_user` file (an OAuth client ID, client secret and refresh token) instead of a service account key:
+
+```json
+{ "type": "authorized_user", "client_id": "...", "client_secret": "...", "refresh_token": "..." }
+```
+
+Events still arrive over Pub/Sub, outbound only, but they come from a [Google Workspace Events API](https://developers.google.com/workspace/events/guides/events-chat) subscription rather than from a Chat app. On start, kern makes sure one subscription delivers new messages from **every space the user is in** (`//chat.googleapis.com/spaces/-`) to `GOOGLE_CHAT_EVENTS_TOPIC`, creating it if missing, reactivating it if suspended, and renewing it before it expires (they last up to 7 days without resource data). Each notification carries only the message name; kern fetches the message with the user's token.
+
+Setup:
+
+1. In a Google Cloud project, enable the **Google Chat API**, **Google Workspace Events API** and **Cloud Pub/Sub API**, and create an OAuth client (type Desktop). Use an **Internal** consent screen if you can; an External app in Testing status gets refresh tokens that expire after 7 days.
+2. Create a Pub/Sub topic and a pull subscription for this agent alone, and grant the agent's user **Pub/Sub Subscriber** on the subscription. Use one topic per agent: it carries every message the user can see.
+3. Sign the user in once and keep the refresh token. Scopes: `chat.messages`, `chat.spaces`, `chat.memberships`, `chat.messages.reactions`, `pubsub`, and `openid` (kern reads the user's ID from it).
+4. Configure kern:
+   ```
+   GOOGLE_CHAT_CREDENTIALS=/run/secrets/agent-google-user.json
+   GOOGLE_CHAT_SUBSCRIPTION=projects/my-project/subscriptions/agent-events
+   GOOGLE_CHAT_EVENTS_TOPIC=projects/my-project/topics/agent-events
+   ```
+
+Behaviour differences from app mode:
+
+- **Every message** in the user's spaces is delivered, with no @mention gate. The agent's own messages and other apps' messages are dropped. Group-room rules and `NO_REPLY` apply, as in Slack and Matrix.
+- **Spaces deliver paired senders only.** Unpaired senders in a space are ignored silently; no pairing code is posted there, so busy spaces aren't spammed. DMs pair as before.
+- **Cards** can't be sent with user credentials unless the project's Chat app is also a member of the space. Markdown (including tables) and file attachments work.
+
+### Agent tool
+
+When the interface is running, the agent has a `googlechat` tool: `spaces`, `history`, `get`, `react`, `unreact`, `members`, `createSpace`, `addMember`, `upload` (a local file, posted as an attachment) and `raw` (any Chat API v1 request). In app mode, Google refuses actions that need user credentials, such as history and reactions; the tool returns Google's error.
+
 ### Limitations
 
-- No outbound files or voice replies; text only from the agent.
+- App mode: no outbound files or voice replies; text only from the agent. User mode can upload files with the `googlechat` tool.
 - No dialogs, cards or slash-command registration (Pub/Sub apps are asynchronous).
-- Doesn't see space messages that don't mention it. Reading all space traffic would need the Google Workspace Events API and admin-approved scopes.
+- App mode doesn't see space messages that don't mention it. User mode does (see above).
 - Display names aren't shown to the agent; it sees `users/<id>`. Record who people are in `USERS.md`.

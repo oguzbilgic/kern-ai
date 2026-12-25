@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "crypto";
 import type { Attachment, Interface, StartOptions } from "./types.js";
 import type { PairingManager } from "../pairing.js";
-import { loadServiceAccountKey, ServiceAccountTokenSource, type TokenSource } from "./google-auth.js";
+import { loadGoogleCredentials, RefreshTokenSource, ServiceAccountTokenSource, type TokenSource } from "./google-auth.js";
+import { setGoogleChatClient } from "../plugins/googlechat/tools.js";
 import { log } from "../log.js";
 import { isNoReply, stripAnsi } from "../util.js";
 
@@ -13,9 +14,17 @@ import { isNoReply, stripAnsi } from "../util.js";
  * Access uses kern's standard PairingManager: DMs auto-pair the first user
  * overall or issue a KERN-XXXX pairing code; spaces stay open on @mention.
  *
+ * User mode: when the credentials file is an `authorized_user` refresh token
+ * instead of a service-account key, the agent is a real Workspace user. Events
+ * then come from a Google Workspace Events API subscription to every space the
+ * user is in (`//chat.googleapis.com/spaces/-`), published to the same Pub/Sub
+ * pull subscription. The agent hears every message in its spaces (no @mention
+ * gate), its own messages are dropped, and space senders must be paired.
+ *
  * Config via env:
  *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
  *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
+ *   GOOGLE_CHAT_EVENTS_TOPIC    user mode only: projects/<project>/topics/<topic> the Events API publishes to
  *   GOOGLE_CHAT_MAX_EVENT_AGE   optional seconds, default 900
  */
 
@@ -25,6 +34,20 @@ export const SCOPES = [
 ];
 const PUBSUB_API = "https://pubsub.googleapis.com/v1";
 const CHAT_API = "https://chat.googleapis.com/v1";
+const CHAT_UPLOAD_API = "https://chat.googleapis.com/upload/v1";
+const EVENTS_API = "https://workspaceevents.googleapis.com/v1";
+const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
+
+/** User mode: one Events API subscription covers every space the user is a member of. */
+export const ALL_SPACES_TARGET = "//chat.googleapis.com/spaces/-";
+export const USER_EVENT_TYPES = [
+  "google.workspace.chat.message.v1.created",
+  "google.workspace.chat.message.v1.batchCreated",
+];
+/** Renew when less than this is left. Subscriptions without resource data last up to 7 days. */
+const RENEW_BEFORE_MS = 2 * 24 * 3600_000;
+const RENEW_CHECK_MS = 12 * 3600_000;
+const SPACE_CACHE_MAX = 1000;
 
 /** Chat caps a whole message at 32,000 bytes. 4,000 chars is at most 16,000 bytes of UTF-8. */
 export const CHUNK_LIMIT = 4000;
@@ -283,11 +306,15 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
 export interface GoogleChatOptions {
   subscription: string;
   credentialsPath: string;
+  /** User mode: the Pub/Sub topic the Events API subscription publishes to. */
+  eventsTopic?: string;
   pairing?: PairingManager | null;
   maxEventAgeSec?: number;
   /** Test seams. */
   fetchImpl?: typeof fetch;
   tokenSource?: TokenSource;
+  /** With tokenSource: run in user mode as this users/<id>. */
+  userModeSelf?: string;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   leaseIntervalMs?: number;
@@ -297,7 +324,7 @@ export interface GoogleChatOptions {
 
 interface ReceivedMessage {
   ackId: string;
-  message?: { data?: string; messageId?: string };
+  message?: { data?: string; messageId?: string; attributes?: Record<string, string> };
 }
 
 interface InflightEntry {
@@ -357,6 +384,12 @@ export class GoogleChatInterface implements Interface {
   private _status: "connected" | "disconnected" | "error" = "disconnected";
   private _statusDetail?: string;
 
+  // User mode (authorized_user credentials).
+  private userMode = false;
+  private selfId: string | null = null;
+  private spaceTypes = new Map<string, string>();
+  private renewTimer: ReturnType<typeof setInterval> | null = null;
+
   constructor(opts: GoogleChatOptions) {
     this.opts = opts;
     this.fetchImpl = opts.fetchImpl || fetch;
@@ -372,10 +405,19 @@ export class GoogleChatInterface implements Interface {
 
   get status() { return this._status; }
   get statusDetail() { return this._statusDetail; }
+  /** "user" when acting as a real Workspace user, "app" when acting as a Chat app. */
+  get mode(): "user" | "app" { return this.userMode ? "user" : "app"; }
+  get self(): string | null { return this.selfId; }
 
   async start({ onMessage }: StartOptions): Promise<void> {
     if (!(await this.init(onMessage))) return;
     this.running = true;
+    setGoogleChatClient(this);
+    if (this.userMode) {
+      await this.ensureEventsSubscription();
+      this.renewTimer = setInterval(() => { this.ensureEventsSubscription().catch(() => {}); }, RENEW_CHECK_MS);
+      this.renewTimer.unref?.();
+    }
     this.pullLoop().catch((err) => {
       log.error("googlechat", `pull loop crashed: ${err?.message || err}`);
       this._status = "error";
@@ -386,6 +428,9 @@ export class GoogleChatInterface implements Interface {
   async stop(): Promise<void> {
     this.running = false;
     this.abort?.abort();
+    if (this.renewTimer) clearInterval(this.renewTimer);
+    this.renewTimer = null;
+    setGoogleChatClient(null);
     for (const entry of this.inflight.values()) if (entry.lease) clearInterval(entry.lease);
     this._status = "disconnected";
   }
@@ -402,14 +447,39 @@ export class GoogleChatInterface implements Interface {
     if (!/^projects\/[^/]+\/subscriptions\/[^/]+$/.test(this.opts.subscription)) {
       return fail("GOOGLE_CHAT_SUBSCRIPTION must look like projects/<project>/subscriptions/<subscription>");
     }
-    if (!this.tokens) {
+    if (this.tokens) {
+      if (this.opts.userModeSelf) {
+        this.userMode = true;
+        this.selfId = this.opts.userModeSelf;
+      }
+    } else {
       try {
-        const { key, permissionWarning } = await loadServiceAccountKey(this.opts.credentialsPath);
-        if (permissionWarning) log.warn("googlechat", permissionWarning);
-        this.tokens = new ServiceAccountTokenSource(key, SCOPES, this.fetchImpl, this.now);
+        const creds = await loadGoogleCredentials(this.opts.credentialsPath);
+        if (creds.permissionWarning) log.warn("googlechat", creds.permissionWarning);
+        if (creds.kind === "authorized_user") {
+          this.tokens = new RefreshTokenSource(creds.user, this.fetchImpl, this.now);
+          this.userMode = true;
+        } else {
+          this.tokens = new ServiceAccountTokenSource(creds.key, SCOPES, this.fetchImpl, this.now);
+        }
       } catch (err: any) {
         return fail(err?.message || "could not load credentials");
       }
+    }
+    if (this.userMode) {
+      if (!this.opts.eventsTopic || !/^projects\/[^/]+\/topics\/[^/]+$/.test(this.opts.eventsTopic)) {
+        return fail("user credentials need GOOGLE_CHAT_EVENTS_TOPIC=projects/<project>/topics/<topic>");
+      }
+      if (!this.selfId) {
+        try {
+          const info = await this.api("GET", USERINFO_URL);
+          if (typeof info?.sub !== "string" || !/^[0-9]+$/.test(info.sub)) throw new Error("no subject");
+          this.selfId = `users/${info.sub}`;
+        } catch (err: any) {
+          return fail(`cannot identify the signed-in user (grant the openid or userinfo.email scope): ${err?.message || err}`);
+        }
+      }
+      log("googlechat", `user mode as ${this.selfId}`);
     }
     return true;
   }
@@ -499,7 +569,7 @@ export class GoogleChatInterface implements Interface {
         this._status = "error";
         this._statusDetail = err?.message || String(err);
         if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
-          log.error("googlechat", `pull failed, retrying in 5 minutes (check the subscription name and the service account's Pub/Sub Subscriber role): ${this._statusDetail}`);
+          log.error("googlechat", `pull failed, retrying in 5 minutes (check the subscription name and that the credentials' account has Pub/Sub Subscriber on it): ${this._statusDetail}`);
           await this.sleep(AUTH_ERROR_RETRY_MS);
           continue;
         }
@@ -518,6 +588,8 @@ export class GoogleChatInterface implements Interface {
    */
   async handleReceived(rm: ReceivedMessage): Promise<void> {
     const ackId = rm.ackId;
+    const ceType = rm.message?.attributes?.["ce-type"];
+    if (ceType) return this.handleWorkspaceEvent(rm, ceType);
     let raw: any;
     try {
       raw = JSON.parse(Buffer.from(rm.message?.data || "", "base64").toString("utf-8"));
@@ -528,6 +600,94 @@ export class GoogleChatInterface implements Interface {
     }
     const ev = normalizeEvent(raw);
     const key = ev.message?.name || `pubsub:${rm.message?.messageId || ackId}`;
+    return this.processEvent(ev, key, ackId);
+  }
+
+  /**
+   * User mode: a Workspace Events API notification. The payload carries only
+   * the message name (no resource data, so the subscription can last 7 days),
+   * so the message and its space are fetched with the user's token.
+   */
+  private async handleWorkspaceEvent(rm: ReceivedMessage, ceType: string): Promise<void> {
+    const ackId = rm.ackId;
+    if (!this.userMode || !USER_EVENT_TYPES.includes(ceType)) {
+      log.debug("googlechat", `ignoring workspace event ${ceType}`);
+      await this.ack([ackId]);
+      return;
+    }
+    let data: any;
+    try {
+      data = JSON.parse(Buffer.from(rm.message?.data || "", "base64").toString("utf-8"));
+    } catch {
+      log.warn("googlechat", `ignoring undecodable workspace event ${rm.message?.messageId || "?"}`);
+      await this.ack([ackId]);
+      return;
+    }
+    const items: any[] = ceType.endsWith(".batchCreated") ? (Array.isArray(data?.messages) ? data.messages : []) : [data];
+    const names = items
+      .map((it) => it?.message?.name)
+      .filter((n): n is string => typeof n === "string" && MESSAGE_NAME.test(n));
+    if (names.length === 0) {
+      await this.ack([ackId]);
+      return;
+    }
+    let handedOff = false;
+    for (const name of names) {
+      if (this.done.has(name) || this.inflight.has(name)) {
+        const live = this.inflight.get(name);
+        if (live && !live.acked) {
+          live.ackIds.push(ackId);
+          handedOff = true;
+        }
+        continue;
+      }
+      let message: any;
+      try {
+        message = await this.api("GET", `${CHAT_API}/${name}`);
+      } catch (err: any) {
+        if (err?.status === 404 || err?.status === 403) {
+          // Deleted before we got to it, or no longer visible to this user.
+          this.markDone(name);
+          continue;
+        }
+        // Transient: leave unacked so Pub/Sub redelivers.
+        log.warn("googlechat", `fetching ${name} failed, will retry on redelivery: ${err?.message || err}`);
+        return;
+      }
+      const spaceName = name.slice(0, name.indexOf("/messages/"));
+      const spaceType = await this.spaceType(spaceName);
+      const ev = normalizeEvent({
+        type: "MESSAGE",
+        eventTime: message?.createTime,
+        user: message?.sender,
+        space: { name: spaceName, spaceType },
+        message,
+      });
+      // A batch shares one ackId: it is acked when its first message settles.
+      await this.processEvent(ev, name, ackId);
+      handedOff = true;
+    }
+    if (!handedOff) await this.ack([ackId]);
+  }
+
+  /** spaceType for a space (DIRECT_MESSAGE, GROUP_CHAT, SPACE), cached. */
+  private async spaceType(space: string): Promise<string | undefined> {
+    const cached = this.spaceTypes.get(space);
+    if (cached) return cached;
+    try {
+      const res = await this.api("GET", `${CHAT_API}/${space}`);
+      if (typeof res?.spaceType === "string") {
+        if (this.spaceTypes.size >= SPACE_CACHE_MAX) this.spaceTypes.clear();
+        this.spaceTypes.set(space, res.spaceType);
+        return res.spaceType;
+      }
+    } catch (err: any) {
+      log.warn("googlechat", `cannot read ${space}: ${err?.message || err}`);
+    }
+    return undefined;
+  }
+
+  private async processEvent(ev: ChatEvent, key: string, ackId: string): Promise<void> {
 
     // 1. Dedupe. An in-flight duplicate is not acked: its newer ackId joins
     //    the lease and the final ack, so the original stays unacked until the
@@ -579,21 +739,32 @@ export class GoogleChatInterface implements Interface {
       return;
     }
 
-    // 3. Other apps never instruct the agent (also prevents bot loops).
-    if (user.type === "BOT") {
+    // 3. Other apps never instruct the agent (also prevents bot loops), and
+    //    in user mode the agent's own messages come back as events too.
+    if (user.type === "BOT" || (this.userMode && sender === this.selfId)) {
+      this.markDone(key);
       await this.ack([ackId]);
       return;
     }
 
-    // 4. Spaces only deliver @mentions (Chat enforces this; checked defensively).
-    if (!dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
+    // 4. App mode: spaces only deliver @mentions (Chat enforces this; checked
+    //    defensively). User mode hears every message in its spaces.
+    if (!this.userMode && !dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
       await this.ack([ackId]);
       return;
     }
 
     const target = this.replyTarget(space, ev.message.threadName);
 
-    // 5. Pairing for DMs (spaces stay open on @mention, matching Telegram/Slack/Discord).
+    // 5. User mode: a space delivers only paired senders. No pairing code is
+    //    posted there, so a busy space is never spammed with codes.
+    if (this.userMode && !dm && this.pairing && !this.pairing.isPaired(sender)) {
+      this.markDone(key);
+      await this.ack([ackId]);
+      return;
+    }
+
+    // 6. Pairing for DMs (app-mode spaces stay open on @mention, matching Telegram/Slack/Discord).
     if (dm && this.pairing && !this.pairing.isPaired(sender)) {
       if (!this.pairing.hasAnyPairedUsers()) {
         await this.pairing.autoPairFirst(sender, "googlechat", space.name);
@@ -619,7 +790,7 @@ export class GoogleChatInterface implements Interface {
       if (a.isDrive || !a.resourceName) placeholders.push(`[attachment: ${a.contentName || "file"} (Drive file, not downloaded)]`);
     }
     if (!text && downloadable.length === 0 && placeholders.length === 0) {
-      if (!dm) text = "(mentioned with no message)";
+      if (!dm && !this.userMode) text = "(mentioned with no message)";
       else {
         await this.ack([ackId]);
         return;
@@ -779,6 +950,95 @@ export class GoogleChatInterface implements Interface {
       }
       this.inflight.delete(key);
     }
+  }
+
+  // --- User mode: Events API subscription ----------------------------------
+
+  /**
+   * Make sure one active Events API subscription delivers new messages from
+   * every space the user is in to `eventsTopic`: create it if missing,
+   * reactivate it if suspended, extend it when it is close to expiring.
+   */
+  async ensureEventsSubscription(): Promise<void> {
+    if (!this.userMode || !this.opts.eventsTopic) return;
+    try {
+      const filter = `event_types:"${USER_EVENT_TYPES[0]}" AND target_resource="${ALL_SPACES_TARGET}"`;
+      const list = await this.api("GET", `${EVENTS_API}/subscriptions?filter=${encodeURIComponent(filter)}`);
+      const subs: any[] = (Array.isArray(list?.subscriptions) ? list.subscriptions : [])
+        .filter((s: any) => s?.notificationEndpoint?.pubsubTopic === this.opts.eventsTopic);
+      const sub = subs.find((s: any) => s?.state === "ACTIVE") || subs[0];
+      if (!sub) {
+        await this.api("POST", `${EVENTS_API}/subscriptions`, {
+          targetResource: ALL_SPACES_TARGET,
+          eventTypes: USER_EVENT_TYPES,
+          notificationEndpoint: { pubsubTopic: this.opts.eventsTopic },
+          payloadOptions: { includeResource: false },
+        });
+        log("googlechat", `created Events subscription for all spaces → ${this.opts.eventsTopic}`);
+        return;
+      }
+      if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) return;
+      if (sub.state === "SUSPENDED") {
+        await this.api("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
+        log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
+        return;
+      }
+      const expires = Date.parse(sub.expireTime || "");
+      if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
+        // ttl 0 = the longest the API allows.
+        await this.api("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
+        log("googlechat", `renewed Events subscription ${sub.name}`);
+      }
+    } catch (err: any) {
+      log.error("googlechat", `Events subscription check failed: ${err?.message || err}`);
+      this._status = "error";
+      this._statusDetail = `Events subscription: ${err?.message || err}`;
+    }
+  }
+
+  // --- API access for the googlechat tool ------------------------------------
+
+  /** Call the Chat REST API with this interface's credentials. `path` is relative to /v1, e.g. "spaces/X/messages". */
+  async chatApi(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<any> {
+    if (!this.tokens) throw new Error("Google Chat is not connected");
+    if (!/^(spaces|users|media)[/:A-Za-z0-9_.?=&%-]*$/.test(path) || path.includes("..")) {
+      throw new Error("path must be a Chat API v1 path such as spaces/X/messages");
+    }
+    try {
+      return await this.api(method, `${CHAT_API}/${path}`, body);
+    } catch (err: any) {
+      if (err instanceof HttpError) throw new Error(`${err.message}: ${err.body}`);
+      throw err;
+    }
+  }
+
+  /** Upload a file to a space and post it as a message (optionally with text). */
+  async uploadFile(space: string, filename: string, data: Buffer, contentType: string, text?: string, thread?: string): Promise<any> {
+    if (!SPACE_NAME.test(space)) throw new Error("space must look like spaces/<id>");
+    if (!this.tokens) throw new Error("Google Chat is not connected");
+    const token = await this.tokens.getToken();
+    const form = new FormData();
+    form.append("metadata", new Blob([JSON.stringify({ filename })], { type: "application/json" }));
+    form.append("file", new Blob([new Uint8Array(data)], { type: contentType }), filename);
+    const res = await this.fetchImpl(`${CHAT_UPLOAD_API}/${space}/attachments:upload?uploadType=multipart`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+      signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+    });
+    const out = await res.text();
+    if (!res.ok) throw new Error(`upload ${res.status}: ${out.slice(0, 300)}`);
+    const ref = JSON.parse(out)?.attachmentDataRef;
+    if (!ref) throw new Error("upload returned no attachmentDataRef");
+    const body: Record<string, unknown> = { attachment: [{ attachmentDataRef: ref }] };
+    if (text) body.text = text;
+    let url = `${CHAT_API}/${space}/messages`;
+    if (thread) {
+      if (!THREAD_NAME.test(thread) || !thread.startsWith(`${space}/threads/`)) throw new Error("thread must belong to the space");
+      body.thread = { name: thread };
+      url += "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD";
+    }
+    return this.api("POST", url, body);
   }
 
   // --- Targets -------------------------------------------------------------
