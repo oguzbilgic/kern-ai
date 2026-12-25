@@ -198,6 +198,7 @@ NOSTR_NSEC=nsec1...
 GOOGLE_CHAT_SUBSCRIPTION=projects/my-project/subscriptions/kern-chat-sub
 GOOGLE_CHAT_CREDENTIALS=/run/secrets/kern-chat-sa.json  # path to the key file, never the key itself
 # GOOGLE_CHAT_MAX_EVENT_AGE=900  # optional: drop older events (seconds)
+# GOOGLE_CHAT_EVENTS_TOPIC=projects/my-project/topics/kern-events  # user mode only (authorized_user credentials)
 KERN_AUTH_TOKEN=...
 ```
 
