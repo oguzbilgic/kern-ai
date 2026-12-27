@@ -50,6 +50,8 @@ The agent manages this file — reads it to know who people are, updates it as i
 
 The first person to message the bot on Telegram, Slack, or Matrix is auto-paired as the operator — no code needed, silent. TUI and web users are always the operator — no pairing needed.
 
+Only operators can run [chat commands](chat-commands.md#who-can-run-them) such as `/restart`; other paired users can chat but not run them. To choose the operators yourself, for example to add a second person or the same person on another network, set `operators` in `.kern/config.json`.
+
 Every subsequent Telegram/Slack/Matrix user goes through the pairing code flow.
 
 ## Approving users

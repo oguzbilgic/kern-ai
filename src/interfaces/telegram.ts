@@ -279,6 +279,7 @@ export class TelegramInterface implements Interface {
             userId: userId.toString(),
             chatId,
             interface: "telegram",
+            isDirect: ctx.chat.type === "private",
             channel: `telegram:${chatId}`,
             attachments: attachments.length > 0 ? attachments : undefined,
           },

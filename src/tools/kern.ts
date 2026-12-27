@@ -408,7 +408,8 @@ export const kernTool = tool({
         if (paired.length > 0) {
           lines.push("Paired users:");
           for (const u of paired) {
-            lines.push(`  ${u.userId} (${u.interface}, paired ${u.pairedAt})`);
+            const role = _pairingManager.isOperator(u.userId, u.interface, _config?.operators) ? ", operator" : "";
+            lines.push(`  ${u.userId} (${u.interface}, paired ${u.pairedAt}${role})`);
           }
         } else {
           lines.push("No paired users.");

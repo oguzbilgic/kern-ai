@@ -175,6 +175,7 @@ export class SlackInterface implements Interface {
             userId,
             chatId: channelId,
             interface: "slack",
+            isDirect: isDM,
             channel: channelLabel,
             attachments: attachments.length > 0 ? attachments : undefined,
           },

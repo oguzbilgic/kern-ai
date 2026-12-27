@@ -59,6 +59,8 @@ export interface KernConfig extends ModelConnection {
   mediaContext: number;
 
   // Interface
+  /** User IDs that can run chat commands. Empty = the first paired user. */
+  operators: string[];
   telegramTools: boolean;
   discordMentionOnly: boolean;
   /** Nostr relay URLs. Empty array = built-in public defaults. Overridable via NOSTR_RELAYS. */
@@ -123,6 +125,7 @@ export const configDefaults: KernConfig = {
   mediaModel: "",
   audioModel: "",
   mediaContext: 0,
+  operators: [],
   telegramTools: false,
   discordMentionOnly: true,
   nostrRelays: [],
@@ -156,6 +159,7 @@ const FIELD_TYPES: Record<string, string> = {
   mediaModel: "model-ref",
   audioModel: "model-ref",
   mediaContext: "number",
+  operators: "string[]",
   telegramTools: "boolean",
   discordMentionOnly: "boolean",
   nostrRelays: "string[]",

@@ -73,6 +73,7 @@ Messages enter the runtime via two paths:
 | `chatId` | `string` | yes | Conversation/room identifier (platform-specific) |
 | `interface` | `string` | yes | Interface name — for example `telegram`, `slack`, `matrix`, `cli` |
 | `channel` | `string` | no | Human-readable channel label used in the text prefix and SSE events |
+| `isDirect` | `boolean` | no | `true` in a one-to-one conversation. Unset counts as a shared room, where `/restart` is refused |
 | `attachments` | `Attachment[]` | no | Media files attached to the message |
 
 **HTTP clients** (web UI, TUI) POST to the agent's `/message` endpoint with a flat JSON payload. The server maps fields directly into the runtime; there is no `chatId` on this path.

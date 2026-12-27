@@ -218,6 +218,25 @@ export class MatrixInterface implements Interface {
     return resolutionPromise;
   }
 
+  /**
+   * Whether only the agent and one other user are in the room. Matrix events
+   * don't say, so this asks the server, and only for messages that look like a
+   * chat command. If the server can't answer, it counts as a shared room.
+   */
+  private async isDirectRoom(roomId: string, text: string): Promise<boolean> {
+    if (!/^\s*[/!]/.test(text)) return false;
+    try {
+      const res = await this.api<{ joined?: Record<string, unknown> }>(
+        "GET",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/joined_members`,
+      );
+      return Object.keys(res.joined || {}).length === 2;
+    } catch (err: any) {
+      log.warn("matrix", `cannot check members of ${roomId}: ${err.message || err}`);
+      return false;
+    }
+  }
+
   private async isRoomUsableForUser(roomId: string, userId: string): Promise<boolean> {
     try {
       // 1. Verify recipient membership
@@ -545,6 +564,7 @@ export class MatrixInterface implements Interface {
           userId: sender,
           chatId: roomId,
           interface: "matrix",
+          isDirect: await this.isDirectRoom(roomId, text),
           channel: `matrix:${roomId}`,
           attachments: attachments.length > 0 ? attachments : undefined,
         },

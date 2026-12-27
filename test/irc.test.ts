@@ -326,6 +326,7 @@ test("DM: authenticated sender is keyed on account, not nick", async () => {
   assert.equal(received[0].text, "hello");
   assert.equal(received[0].chatId, "127.0.0.1/spoofer", "replies go back to the nick");
   assert.equal(received[0].channel, "irc:127.0.0.1/spoofer");
+  assert.equal(received[0].isDirect, true);
 
   await waitFor(() => server.privmsgs().length > 0);
   assert.deepEqual(server.privmsgs()[0], ["spoofer", "pong"]);
@@ -362,6 +363,7 @@ test("channel: receives all messages, strips leading nick address", async () => 
   await waitFor(() => received.length === 2);
   assert.equal(received[1].text, "status?", "leading address is stripped");
   assert.equal(received[1].chatId, "127.0.0.1/#homelab", "replies go to the channel");
+  assert.equal(received[1].isDirect, false);
 
   await waitFor(() => server.privmsgs().length > 0);
   assert.deepEqual(server.privmsgs()[0], ["#homelab", "pong"]);

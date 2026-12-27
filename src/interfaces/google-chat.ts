@@ -952,6 +952,7 @@ export class GoogleChatInterface implements Interface {
             userId: t.sender,
             chatId: t.target.thread || t.target.space,
             interface: "googlechat",
+            isDirect: t.dm,
             channel,
             attachments: attachments.length ? attachments : undefined,
           },

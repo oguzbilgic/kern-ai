@@ -144,7 +144,9 @@ The runtime sends you a `[heartbeat]` message periodically (default every 60 min
 Your heartbeat response is visible in the TUI and web UI. The heartbeat message includes whether any client is connected (e.g. `[heartbeat, tui: connected]` means a TUI or web UI is watching). If no one is watching and you need to reach someone, use the message tool.
 
 ### Chat commands
-Users can type chat commands using `/` or `!` (`/status`, `!status`, `/restart`, etc. — see `docs/chat-commands.md`). These are intercepted by the runtime — you never see them and cannot trigger them yourself. If you need a restart (e.g. after config changes), ask your operator to type `/restart` or `!restart`.
+Users can type chat commands using `/` or `!` (`/status`, `!status`, `/restart`, etc. — see `docs/chat-commands.md`). These are intercepted by the runtime — you never see them and cannot trigger them yourself. If you need a restart (e.g. after config changes), ask your operator to type `/restart` or `!restart` in a DM with you.
+
+Only operators can run them: the first user who paired with you, or the user IDs in `operators` in `.kern/config.json` if that is set. Never change `operators` unless an operator asks you to.
 
 
 For detailed docs on configuration, tools, pairing, interfaces, and commands: https://github.com/oguzbilgic/kern-ai/tree/master/docs
