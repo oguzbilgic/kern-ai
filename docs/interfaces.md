@@ -456,7 +456,7 @@ You need a Google Cloud project in the same Google Workspace organization as the
    ```
 10. Restart the agent, then DM the app from Google Chat (search for it by name under Apps).
 
-Permissions, in short: Chat (as the account from step 7) publishes to the topic; kern's service account subscribes to the subscription and calls the Chat API as the app with the `chat.bot` scope, which needs no IAM role and no admin approval.
+Permissions, in short: Chat (as the account from step 7) publishes to the topic; kern's service account subscribes to the subscription and calls the Chat API as the app with the `chat.bot` scope, which needs no IAM role and no admin approval. Only [hearing every space message](#hearing-every-space-message-as-an-app) needs an administrator.
 
 ### Environment
 
@@ -464,6 +464,7 @@ Permissions, in short: Chat (as the account from step 7) publishes to the topic;
 |---|---|---|
 | `GOOGLE_CHAT_SUBSCRIPTION` | yes | Full subscription name, `projects/<project>/subscriptions/<sub>`. Setting it turns the channel on. |
 | `GOOGLE_CHAT_CREDENTIALS` | no | Path to the service account key file. Falls back to `GOOGLE_APPLICATION_CREDENTIALS`. |
+| `GOOGLE_CHAT_EVENTS_TOPIC` | user mode only | `projects/<project>/topics/<topic>`. In app mode it turns on [hearing every space message](#hearing-every-space-message-as-an-app). |
 | `GOOGLE_CHAT_MAX_EVENT_AGE` | no | Seconds. Older events are dropped (default `900`; `0` processes any age). |
 
 The key is read from the file at startup and never logged. kern warns if the file is readable by group or others. In Docker, mount it read-only and owned by the image's `agent` user, or the agent can't read a `chmod 600` file (`docker run --rm --entrypoint id <image>` shows the uid, 1001 in the current image):
@@ -483,7 +484,7 @@ docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
 
 ### Behavior
 
-- **DMs** deliver every message. **Spaces and group chats** deliver only messages that @mention the app: Google Chat doesn't send apps the rest. This differs from Slack, Matrix and IRC (which see every message) and matches Discord's default. The mention itself is stripped from the text.
+- **DMs** deliver every message. **Spaces and group chats** deliver only messages that @mention the app: Google Chat doesn't send apps the rest unless you turn on [every space message](#hearing-every-space-message-as-an-app). This differs from Slack, Matrix and IRC (which see every message) and matches Discord's default. The mention itself is stripped from the text.
 - **Replies** go to the same DM, or the same thread in a named space. Only the final reply is posted (no streamed intermediate text); Chat apps have no typing indicator.
 - **Formatting**: replies are sent as Markdown (`markupSyntax: MARKUP_SYNTAX_MARKDOWN`). If the API rejects that, kern converts to Chat's classic syntax (`*bold*`, `_italic_`, `<url|text>`) for the rest of the run.
 - **Long replies** are split at 4,000 characters on line or word boundaries (code fences are closed and reopened across a split) and posted about one per second, which is Chat's write limit per space. `429` and `5xx` responses are retried with backoff.
@@ -493,6 +494,30 @@ docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
 - **Backlog**: events older than `GOOGLE_CHAT_MAX_EVENT_AGE` (15 minutes by default) are dropped, so an agent that was down for a day doesn't answer old messages.
 - **`message` tool**: `interface: "googlechat"` with a paired `users/<id>` (resolved via pairing `chatId`, DM cache, or `spaces:findDirectMessage`), a `spaces/<id>`, or a `spaces/<id>/threads/<id>`.
 - **Errors**: if a turn fails, a DM gets the error text and a space gets only "Something went wrong while handling that message." (a space can include people outside the DM). A `401`, `403` or `404` on pull is retried every 5 minutes and `kern status` shows the error; check the subscription name and the Subscriber role. Other errors retry with backoff, and every request has a timeout.
+
+### Hearing every space message as an app
+
+A Chat app can also hear space messages that don't @mention it, without signing in as a user. A Workspace administrator approves the `https://www.googleapis.com/auth/chat.app.messages.readonly` scope once, and kern then keeps one [Google Workspace Events API](https://developers.google.com/workspace/events/guides/events-chat) subscription per named space and group chat the app is in.
+
+Setup, on top of the steps above:
+
+1. In the app's Google Cloud project, enable the **Google Workspace Events API** and the **Google Workspace Marketplace SDK**.
+2. On kern's service account, Advanced settings → **Create Google Workspace Marketplace-compatible OAuth client**.
+3. In the Marketplace SDK's App Configuration, set visibility to **Private**, installation to **Individual + admin install** and the integration to **Chat app**, and add the scope above. Then complete the Store Listing page and publish. A private app is published within your organization without a Google review.
+4. An administrator installs the app and approves the scope ([Google's steps](https://developers.google.com/workspace/chat/authenticate-authorize-chat-app#admin-approval)). Trusting the OAuth client under App access control isn't enough. Leave the app on for the whole organization: limited to some organizational units, the Admin console still shows the scope as granted but Google refuses it. The app only hears spaces it has been added to.
+5. On the topic from step 2 of the setup, also grant **Pub/Sub Publisher** to `chat-api-push@system.gserviceaccount.com`, which publishes the space messages. Add-on apps have only the add-ons service agent there so far.
+6. Point kern at that topic, the one its Pub/Sub subscription reads, and restart:
+   ```
+   GOOGLE_CHAT_EVENTS_TOPIC=projects/my-project/topics/kern-chat
+   ```
+
+What changes:
+
+- **Paired senders are heard without an @mention.** Unpaired senders are ignored silently unless they @mention the app, which still works for anyone in the space. Group-room rules and `NO_REPLY` apply, and each message heard is a turn.
+- **@mentions stay in the text** of space messages, so the agent can tell what was meant for it or for another app. A command (`@app /status`) or a bare mention is still stripped. After a restart, a message that mentions only another app is skipped until kern has posted or been @mentioned once: that is how it learns its own user ID.
+- **Files need an @mention.** Google doesn't let an app download files from messages that don't mention it. The agent sees the file's name and can ask for it to be sent again with a mention.
+- **Subscriptions follow the app.** kern creates the missing ones at startup and when the app is added to a space, deletes a space's when the app is removed, and checks every 12 hours to renew any with less than 2 days left (they last up to 7). DMs need none.
+- **If approval is missing or revoked**, DMs and @mentions keep working. The log and `kern status` show what Google refused, and kern tries again every 5 minutes.
 
 ### User mode (the agent as a real Workspace user)
 
@@ -532,7 +557,7 @@ When the interface is running, the agent has a `googlechat` tool: `spaces`, `his
 
 - In app mode, kern sends text replies only. User mode can upload files with the `googlechat` tool.
 - No dialogs, cards or slash-command registration (Pub/Sub apps are asynchronous).
-- App mode doesn't see space messages that don't mention it. User mode does (see above).
+- App mode doesn't see space messages that don't mention it unless an administrator [approves that](#hearing-every-space-message-as-an-app). User mode does (see above).
 - Display names aren't shown to the agent; it sees `users/<id>`. Record who people are in `USERS.md`.
 App mode doesn't see space messages that don't mention it. User mode does (see above).
 - Display names aren't shown to the agent; it sees `users/<id>`. Record who people are in `USERS.md`.

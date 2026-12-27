@@ -21,10 +21,16 @@ import { isNoReply, stripAnsi } from "../util.js";
  * pull subscription. The agent hears every message in its spaces (no @mention
  * gate), its own messages are dropped, and space senders must be paired.
  *
+ * App mode can hear every space message too: with GOOGLE_CHAT_EVENTS_TOPIC set
+ * and an administrator's one-time approval of `chat.app.messages.readonly`,
+ * kern keeps one Events API subscription per space the app is in. Unmentioned
+ * messages must come from paired senders; @mentions still work for anyone.
+ *
  * Config via env:
  *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
  *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
- *   GOOGLE_CHAT_EVENTS_TOPIC    user mode only: projects/<project>/topics/<topic> the Events API publishes to
+ *   GOOGLE_CHAT_EVENTS_TOPIC    projects/<project>/topics/<topic> the Events API publishes to (required in
+ *                               user mode; in app mode, turns on hearing every space message)
  *   GOOGLE_CHAT_MAX_EVENT_AGE   optional seconds, default 900
  */
 
@@ -32,6 +38,8 @@ export const SCOPES = [
   "https://www.googleapis.com/auth/pubsub",
   "https://www.googleapis.com/auth/chat.bot",
 ];
+/** App mode, every space message. Needs a Workspace administrator's approval, so it gets its own token. */
+export const APP_MESSAGES_SCOPE = "https://www.googleapis.com/auth/chat.app.messages.readonly";
 const PUBSUB_API = "https://pubsub.googleapis.com/v1";
 const CHAT_API = "https://chat.googleapis.com/v1";
 const CHAT_UPLOAD_API = "https://chat.googleapis.com/upload/v1";
@@ -42,6 +50,8 @@ const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 export const ALL_SPACES_TARGET = "//chat.googleapis.com/spaces/-";
 export const USER_EVENT_TYPES = ["google.workspace.chat.message.v1.created"];
 const BATCH_CREATED = "google.workspace.chat.message.v1.batchCreated";
+/** Events about a subscription itself: suspended, expirationReminder, expired. */
+const SUBSCRIPTION_EVENT = "google.workspace.events.subscription.v1.";
 /** Renew when less than this is left. Subscriptions without resource data last up to 7 days. */
 const RENEW_BEFORE_MS = 2 * 24 * 3600_000;
 const RENEW_CHECK_MS = 12 * 3600_000;
@@ -68,6 +78,8 @@ const SPACE_NAME = /^spaces\/[A-Za-z0-9_-]+$/;
 const THREAD_NAME = /^spaces\/[A-Za-z0-9_-]+\/threads\/[A-Za-z0-9_-]+$/;
 const USER_NAME = /^users\/[A-Za-z0-9_-]+$/;
 const MESSAGE_NAME = /^spaces\/[A-Za-z0-9_-]+\/messages\/[A-Za-z0-9_.-]+$/;
+const SUBSCRIPTION_NAME = /^subscriptions\/[A-Za-z0-9_-]+$/;
+const TOPIC_NAME = /^projects\/[^/]+\/topics\/[^/]+$/;
 const EMAIL = /^[^\s@<>()\[\],;:"\\]+@[A-Za-z0-9.-]+$/;
 
 export function isSafeResourceName(name: string): boolean {
@@ -140,12 +152,22 @@ function pickSpace(s: any): ChatSpace | undefined {
   };
 }
 
+/** The Chat apps a message @mentions, each once. */
+function mentionedApps(m: any): any[] {
+  const annotations: any[] = Array.isArray(m?.annotations) ? m.annotations : [];
+  const apps = annotations.map((a) => (a?.type === "USER_MENTION" ? a.userMention?.user : undefined)).filter((u) => u?.type === "BOT");
+  return [...new Map(apps.map((u) => [u.name, u])).values()];
+}
+
+/** Whether a message @mentions a Chat app: any app, or only `app` (users/<id>) when given. */
+function mentionsApp(m: any, app?: string): boolean {
+  return mentionedApps(m).some((u) => !app || u.name === app);
+}
+
 function pickMessage(m: any): ChatEvent["message"] | undefined {
   if (!m || typeof m !== "object") return undefined;
   const annotations: any[] = Array.isArray(m.annotations) ? m.annotations : [];
-  const mentionsBot = annotations.some(
-    (a) => a?.type === "USER_MENTION" && a?.userMention?.user?.type === "BOT",
-  );
+  const mentionsBot = mentionsApp(m);
   const isSlashCommand = Boolean(m.slashCommand) || annotations.some((a) => a?.type === "SLASH_COMMAND");
   const rawAttachments: any[] = Array.isArray(m.attachment) ? m.attachment : [];
   const attachments: ChatAttachmentRef[] = rawAttachments.map((a) => ({
@@ -305,7 +327,7 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
 export interface GoogleChatOptions {
   subscription: string;
   credentialsPath: string;
-  /** User mode: the Pub/Sub topic the Events API subscription publishes to. */
+  /** The Pub/Sub topic Events API subscriptions publish to. Required in user mode; in app mode it turns on hearing every space message. */
   eventsTopic?: string;
   pairing?: PairingManager | null;
   maxEventAgeSec?: number;
@@ -345,6 +367,19 @@ function isTransient(err: any): boolean {
 
 class HttpError extends Error {
   constructor(message: string, public status: number, public body: string) { super(message); }
+}
+
+/** List URL for the message subscriptions these credentials can see, optionally on one target. */
+function subscriptionsUrl(target?: string): string {
+  const filter = `event_types:"${USER_EVENT_TYPES[0]}"${target ? ` AND target_resource="${target}"` : ""}`;
+  return `${EVENTS_API}/subscriptions?filter=${encodeURIComponent(filter)}`;
+}
+
+/** Google's own message says what is missing, e.g. the administrator approval, so it goes next to the status code. */
+function describeEventsError(err: any): string {
+  const reason = err instanceof HttpError ? err.body.match(/"message":\s*"([^"]+)"/)?.[1] : undefined;
+  const hint = [400, 401, 403].includes(err?.status) ? `; check that an administrator approved ${APP_MESSAGES_SCOPE}` : "";
+  return `${err?.message || err}${reason ? ` (${reason})` : ""}${hint}`;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -391,6 +426,12 @@ export class GoogleChatInterface implements Interface {
   private renewTimer: ReturnType<typeof setTimeout> | null = null;
   private eventsError = false;
 
+  // App mode hearing every space message: set when that is turned on.
+  private messageTokens: TokenSource | null = null;
+  private appId: string | null = null;
+  private spacesProblem?: string;
+  private spacesWork: Promise<unknown> = Promise.resolve();
+
   constructor(opts: GoogleChatOptions) {
     this.opts = opts;
     this.fetchImpl = opts.fetchImpl || fetch;
@@ -405,7 +446,7 @@ export class GoogleChatInterface implements Interface {
   }
 
   get status() { return this._status; }
-  get statusDetail() { return this._statusDetail; }
+  get statusDetail() { return this._statusDetail ?? this.spacesProblem; }
   /** "user" when acting as a real Workspace user, "app" when acting as a Chat app. */
   get mode(): "user" | "app" { return this.userMode ? "user" : "app"; }
   get self(): string | null { return this.selfId; }
@@ -415,6 +456,8 @@ export class GoogleChatInterface implements Interface {
     this.running = true;
     setGoogleChatClient(this);
     if (this.userMode) this.scheduleEventsCheck(await this.ensureEventsSubscription());
+    // Not awaited: DMs and @mentions work without these subscriptions.
+    else if (this.messageTokens) void this.ensureSpaceSubscriptions().then((ok) => this.scheduleEventsCheck(ok));
     this.pullLoop().catch((err) => {
       log.error("googlechat", `pull loop crashed: ${err?.message || err}`);
       this._status = "error";
@@ -458,13 +501,18 @@ export class GoogleChatInterface implements Interface {
           this.userMode = true;
         } else {
           this.tokens = new ServiceAccountTokenSource(creds.key, SCOPES, this.fetchImpl, this.now);
+          if (this.opts.eventsTopic && TOPIC_NAME.test(this.opts.eventsTopic)) {
+            this.messageTokens = new ServiceAccountTokenSource(creds.key, [APP_MESSAGES_SCOPE], this.fetchImpl, this.now);
+          } else if (this.opts.eventsTopic) {
+            this.setSpacesProblem("GOOGLE_CHAT_EVENTS_TOPIC must look like projects/<project>/topics/<topic>");
+          }
         }
       } catch (err: any) {
         return fail(err?.message || "could not load credentials");
       }
     }
     if (this.userMode) {
-      if (!this.opts.eventsTopic || !/^projects\/[^/]+\/topics\/[^/]+$/.test(this.opts.eventsTopic)) {
+      if (!this.opts.eventsTopic || !TOPIC_NAME.test(this.opts.eventsTopic)) {
         return fail("user credentials need GOOGLE_CHAT_EVENTS_TOPIC=projects/<project>/topics/<topic>");
       }
       if (!this.selfId) {
@@ -505,8 +553,8 @@ export class GoogleChatInterface implements Interface {
 
   // --- HTTP helpers --------------------------------------------------------
 
-  private async api(method: string, url: string, body?: unknown, signal?: AbortSignal, timeoutMs = API_TIMEOUT_MS): Promise<any> {
-    const token = await this.tokens!.getToken();
+  private async api(method: string, url: string, body?: unknown, signal?: AbortSignal, timeoutMs = API_TIMEOUT_MS, tokens = this.tokens!): Promise<any> {
+    const token = await tokens.getToken();
     const timeout = AbortSignal.timeout(timeoutMs);
     const res = await this.fetchImpl(url, {
       method,
@@ -522,6 +570,23 @@ export class GoogleChatInterface implements Interface {
       throw new HttpError(`${method} ${url.replace(/\?.*$/, "")} ${res.status}`, res.status, text.slice(0, 300));
     }
     return text ? JSON.parse(text) : {};
+  }
+
+  /** api() with credentials that can read any message in a space: the user's, or the app's administrator-approved scope. */
+  private messagesApi(method: string, url: string, body?: unknown): Promise<any> {
+    return this.api(method, url, body, undefined, API_TIMEOUT_MS, this.messageTokens ?? this.tokens!);
+  }
+
+  /** Every item of a paged list. `url` must already have a query string. */
+  private async listAll(url: string, field: string): Promise<any[]> {
+    const items: any[] = [];
+    let page = "";
+    do {
+      const res = await this.api("GET", url + page);
+      if (Array.isArray(res?.[field])) items.push(...res[field]);
+      page = res?.nextPageToken ? `&pageToken=${encodeURIComponent(res.nextPageToken)}` : "";
+    } while (page);
+    return items;
   }
 
   private pubsub(method: "pull" | "acknowledge" | "modifyAckDeadline", body: unknown, signal?: AbortSignal) {
@@ -613,18 +678,25 @@ export class GoogleChatInterface implements Interface {
       return;
     }
     const ev = normalizeEvent(raw);
+    if (ev.kind === "message" && ev.space && !isDirectMessage(ev.space) && !ev.message?.isSlashCommand) {
+      // In a space this event means the app was @mentioned, so a lone app mention is its own.
+      const apps = mentionedApps(raw.chat?.messagePayload?.message ?? raw.message);
+      if (apps.length === 1) this.learnAppId(apps[0]);
+    }
     const key = ev.message?.name || `pubsub:${rm.message?.messageId || ackId}`;
     return this.processEvent(ev, key, ackId);
   }
 
   /**
-   * User mode: a Workspace Events API notification. The payload carries only
-   * the message name (no resource data, so the subscription can last 7 days),
-   * so the message and its space are fetched with the user's token.
+   * A Workspace Events API notification (user mode, or app mode hearing every
+   * space message). The payload carries only the message name (no resource
+   * data, so the subscription can last 7 days), so the message and its space
+   * are fetched.
    */
   private async handleWorkspaceEvent(rm: ReceivedMessage, ceType: string): Promise<void> {
     const ackId = rm.ackId;
-    if (!this.userMode || (!USER_EVENT_TYPES.includes(ceType) && ceType !== BATCH_CREATED)) {
+    if (this.messageTokens && ceType.startsWith(SUBSCRIPTION_EVENT)) this.scheduleEventsCheck(false);
+    if ((!this.userMode && !this.messageTokens) || (!USER_EVENT_TYPES.includes(ceType) && ceType !== BATCH_CREATED)) {
       log.debug("googlechat", `ignoring workspace event ${ceType}`);
       await this.ack([ackId]);
       return;
@@ -656,8 +728,13 @@ export class GoogleChatInterface implements Interface {
       }
       let message: any;
       try {
-        message = await this.api("GET", `${CHAT_API}/${name}`);
+        message = await this.messagesApi("GET", `${CHAT_API}/${name}`);
       } catch (err: any) {
+        if (this.messageTokens && !isTransient(err)) {
+          // Not marked done: if it mentions the app, the app event still has to run.
+          log.warn("googlechat", `cannot read ${name}: ${err?.message || err}`);
+          continue;
+        }
         if (err?.status === 404 || err?.status === 403) {
           // Deleted before we got to it, or no longer visible to this user.
           this.markDone(name);
@@ -668,6 +745,12 @@ export class GoogleChatInterface implements Interface {
         return;
       }
       const spaceName = name.slice(0, name.indexOf("/messages/"));
+      if (this.messageTokens && mentionsApp(message)) {
+        // An @mention of this app also comes as an app event. Running it only from
+        // there keeps it to one turn even across a /restart. Until the app's own ID
+        // is known, any app mention is treated as possibly this one.
+        if (!this.appId || mentionsApp(message, this.appId)) continue;
+      }
       const spaceType = await this.spaceType(spaceName);
       const ev = normalizeEvent({
         type: "MESSAGE",
@@ -696,7 +779,7 @@ export class GoogleChatInterface implements Interface {
     // Only dispatch after every fetch succeeds and the shared ack is registered.
     try {
       for (const item of events) {
-        await this.processEvent(item.ev, item.key, ackId);
+        await this.processEvent(item.ev, item.key, ackId, true);
       }
     } catch (err) {
       for (const entry of this.inflight.values()) {
@@ -725,7 +808,17 @@ export class GoogleChatInterface implements Interface {
     return undefined;
   }
 
-  private async processEvent(ev: ChatEvent, key: string, ackId: string): Promise<void> {
+  /**
+   * Remember this app's users/<id>. Google has no lookup an app may call for it, so it
+   * comes from the sender of the app's own posts, or from an @mention sent to it.
+   */
+  private learnAppId(user: any): void {
+    if (this.userMode || this.appId || user?.type !== "BOT") return;
+    if (typeof user.name === "string" && USER_NAME.test(user.name) && user.name !== "users/app") this.appId = user.name;
+  }
+
+  /** `overheard`: came from the Events API, so in app mode nobody @mentioned the app. */
+  private async processEvent(ev: ChatEvent, key: string, ackId: string, overheard = false): Promise<void> {
 
     // 1. Dedupe. An in-flight duplicate is not acked: its newer ackId joins
     //    the lease and the final ack, so the original stays unacked until the
@@ -750,12 +843,14 @@ export class GoogleChatInterface implements Interface {
       const who = ev.user ? senderId(ev.user) : "unknown";
       log("googlechat", `added to ${ev.space?.name || "?"} by ${who}`);
       await this.ack([ackId]);
+      if (this.messageTokens && ev.space && !isDirectMessage(ev.space)) this.detach(this.subscribeSpace(ev.space.name));
       return;
     }
     if (ev.kind === "removed") {
       log("googlechat", `removed from ${ev.space?.name || "?"}`);
       if (ev.space) this.forgetSpace(ev.space.name);
       await this.ack([ackId]);
+      if (this.messageTokens && ev.space && !isDirectMessage(ev.space)) this.detach(this.unsubscribeSpace(ev.space.name));
       return;
     }
     if (ev.kind !== "message" || !ev.message || !ev.space || !ev.user) {
@@ -785,19 +880,20 @@ export class GoogleChatInterface implements Interface {
       return;
     }
 
-    // 4. App mode: spaces only deliver @mentions (Chat enforces this; checked
-    //    defensively). User mode hears every message in its spaces.
-    if (!this.userMode && !dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
+    // 4. App events in spaces are always @mentions (Chat enforces this; checked
+    //    defensively). Events API messages and user mode have no @mention gate.
+    if (!this.userMode && !overheard && !dm && !ev.message.mentionsBot && !ev.message.isSlashCommand) {
       await this.ack([ackId]);
       return;
     }
 
     const target = this.replyTarget(space, ev.message.threadName);
 
-    // 5. User mode: a space delivers only paired senders. No pairing code is
-    //    posted there, so a busy space is never spammed with codes.
-    if (this.userMode && !dm && this.pairing && !this.pairing.isPaired(sender)) {
-      this.markDone(key);
+    // 5. Without that gate, a space delivers only paired senders. No pairing code
+    //    is posted there, so a busy space is never spammed with codes. App mode
+    //    doesn't mark it done: an app event for the same message must still run.
+    if ((this.userMode || overheard) && !dm && this.pairing && !this.pairing.isPaired(sender)) {
+      if (this.userMode) this.markDone(key);
       await this.ack([ackId]);
       return;
     }
@@ -822,13 +918,20 @@ export class GoogleChatInterface implements Interface {
     }
 
     let text = (ev.message.argumentText ?? ev.message.text).trim();
+    // argumentText drops every app's @mention. An agent that hears everything needs them to
+    // tell what is meant for it, and "@other-app /restart" must not run here. A command or a
+    // bare mention sent to this app is still stripped.
+    if (this.messageTokens && !dm && (overheard || !/^([/!]|$)/.test(text))) text = ev.message.text.trim();
     const placeholders: string[] = [];
-    const downloadable = ev.message.attachments.filter((a) => !a.isDrive && a.resourceName);
+    // Google refuses an app the files of a message that doesn't @mention it, even with the approved scope.
+    const filesRefused = overheard && !this.userMode;
+    const downloadable = filesRefused ? [] : ev.message.attachments.filter((a) => !a.isDrive && a.resourceName);
     for (const a of ev.message.attachments) {
-      if (a.isDrive || !a.resourceName) placeholders.push(`[attachment: ${a.contentName || "file"} (Drive file, not downloaded)]`);
+      if (filesRefused && !a.isDrive) placeholders.push(`[attachment: ${a.contentName || "file"} (not downloaded: Google Chat only gives you files from messages that @mention you)]`);
+      else if (a.isDrive || !a.resourceName) placeholders.push(`[attachment: ${a.contentName || "file"} (Drive file, not downloaded)]`);
     }
     if (!text && downloadable.length === 0 && placeholders.length === 0) {
-      if (!dm && !this.userMode) text = "(mentioned with no message)";
+      if (!dm && !this.userMode && !overheard) text = "(mentioned with no message)";
       else {
         await this.ack([ackId]);
         return;
@@ -995,7 +1098,7 @@ export class GoogleChatInterface implements Interface {
     }
   }
 
-  // --- User mode: Events API subscription ----------------------------------
+  // --- Events API subscriptions --------------------------------------------
 
   private async waitForOperation(op: any): Promise<void> {
     for (let attempt = 0; ; attempt++) {
@@ -1011,61 +1114,67 @@ export class GoogleChatInterface implements Interface {
   }
 
   private scheduleEventsCheck(ok: boolean): void {
-    if (!this.running || !this.userMode) return;
+    if (!this.running) return;
     if (this.renewTimer) clearTimeout(this.renewTimer);
     this.renewTimer = setTimeout(async () => {
-      const nextOk = await this.ensureEventsSubscription();
+      const nextOk = await (this.userMode ? this.ensureEventsSubscription() : this.ensureSpaceSubscriptions());
       this.scheduleEventsCheck(nextOk);
     }, ok ? RENEW_CHECK_MS : RENEW_RETRY_MS);
     this.renewTimer.unref?.();
   }
 
   /**
-   * Make sure one active Events API subscription delivers new messages from
-   * every space the user is in to `eventsTopic`: create it if missing,
-   * reactivate it if suspended, extend it when it is close to expiring.
+   * Leave one active subscription for `target`, given the ones that exist:
+   * create it if missing, reactivate it if suspended, extend it when it is
+   * close to expiring.
+   */
+  private async upkeepSubscription(target: string, subs: any[]): Promise<void> {
+    const sub = subs.find((s) => s?.state === "ACTIVE") || subs[0];
+    if (!sub) {
+      const op = await this.messagesApi("POST", `${EVENTS_API}/subscriptions`, {
+        targetResource: target,
+        eventTypes: USER_EVENT_TYPES,
+        notificationEndpoint: { pubsubTopic: this.opts.eventsTopic },
+        payloadOptions: { includeResource: false },
+      });
+      await this.waitForOperation(op);
+      log("googlechat", `created Events subscription for ${target === ALL_SPACES_TARGET ? "all spaces" : target} → ${this.opts.eventsTopic}`);
+      return;
+    }
+    const topic = sub.notificationEndpoint?.pubsubTopic;
+    if (topic !== this.opts.eventsTopic) {
+      throw new Error(`${sub.name} publishes to ${topic}; set GOOGLE_CHAT_EVENTS_TOPIC to that topic or delete the old subscription`);
+    }
+    if (sub.payloadOptions?.includeResource) {
+      throw new Error(`${sub.name} has includeResource enabled (4h max TTL); delete the old subscription so kern can recreate it`);
+    }
+    if (typeof sub.name !== "string" || !SUBSCRIPTION_NAME.test(sub.name)) {
+      throw new Error("invalid Events subscription name");
+    }
+    const expires = Date.parse(sub.expireTime || "");
+    if (sub.state === "SUSPENDED") {
+      const op = await this.messagesApi("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
+      await this.waitForOperation(op);
+      log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
+    }
+    if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
+      // ttl 0 = the longest the API allows.
+      const op = await this.messagesApi("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
+      await this.waitForOperation(op);
+      log("googlechat", `renewed Events subscription ${sub.name}`);
+    }
+  }
+
+  /**
+   * User mode: make sure one active Events API subscription delivers new
+   * messages from every space the user is in to `eventsTopic`.
    * Returns true on success so the caller can pick the next check delay.
    */
   async ensureEventsSubscription(): Promise<boolean> {
     if (!this.userMode || !this.opts.eventsTopic) return true;
     try {
-      const filter = `event_types:"${USER_EVENT_TYPES[0]}" AND target_resource="${ALL_SPACES_TARGET}"`;
-      const list = await this.api("GET", `${EVENTS_API}/subscriptions?filter=${encodeURIComponent(filter)}`);
-      const subs: any[] = Array.isArray(list?.subscriptions) ? list.subscriptions : [];
-      const sub = subs.find((s) => s?.state === "ACTIVE") || subs[0];
-      if (!sub) {
-        const op = await this.api("POST", `${EVENTS_API}/subscriptions`, {
-          targetResource: ALL_SPACES_TARGET,
-          eventTypes: USER_EVENT_TYPES,
-          notificationEndpoint: { pubsubTopic: this.opts.eventsTopic },
-          payloadOptions: { includeResource: false },
-        });
-        await this.waitForOperation(op);
-        log("googlechat", `created Events subscription for all spaces → ${this.opts.eventsTopic}`);
-      } else {
-        const topic = sub.notificationEndpoint?.pubsubTopic;
-        if (topic !== this.opts.eventsTopic) {
-          throw new Error(`${sub.name} publishes to ${topic}; set GOOGLE_CHAT_EVENTS_TOPIC to that topic or delete the old subscription`);
-        }
-        if (sub.payloadOptions?.includeResource) {
-          throw new Error(`${sub.name} has includeResource enabled (4h max TTL); delete the old subscription so kern can recreate it`);
-        }
-        if (typeof sub.name !== "string" || !/^subscriptions\/[A-Za-z0-9_-]+$/.test(sub.name)) {
-          throw new Error("invalid Events subscription name");
-        }
-        const expires = Date.parse(sub.expireTime || "");
-        if (sub.state === "SUSPENDED") {
-          const op = await this.api("POST", `${EVENTS_API}/${sub.name}:reactivate`, {});
-          await this.waitForOperation(op);
-          log.warn("googlechat", `reactivated suspended Events subscription ${sub.name} (${sub.suspensionReason || "no reason given"})`);
-        }
-        if (!Number.isFinite(expires) || expires - this.now() < RENEW_BEFORE_MS) {
-          // ttl 0 = the longest the API allows.
-          const op = await this.api("PATCH", `${EVENTS_API}/${sub.name}?updateMask=ttl`, { ttl: "0s" });
-          await this.waitForOperation(op);
-          log("googlechat", `renewed Events subscription ${sub.name}`);
-        }
-      }
+      const list = await this.api("GET", subscriptionsUrl(ALL_SPACES_TARGET));
+      await this.upkeepSubscription(ALL_SPACES_TARGET, Array.isArray(list?.subscriptions) ? list.subscriptions : []);
       this.eventsError = false;
       return true;
     } catch (err: any) {
@@ -1075,6 +1184,76 @@ export class GoogleChatInterface implements Interface {
       this._statusDetail = `Events subscription: ${err?.message || err}`;
       return false;
     }
+  }
+
+  /**
+   * App mode: the same for every named space and group chat the app is in, one
+   * subscription each (`spaces/-` only takes user credentials). DMs are left
+   * out: the app already gets every message there. Returns false if any space
+   * failed, so the caller retries sooner.
+   */
+  ensureSpaceSubscriptions(): Promise<boolean> {
+    return this.queueSpacesWork(async () => {
+      try {
+        const filter = encodeURIComponent('spaceType = "SPACE" OR spaceType = "GROUP_CHAT"');
+        const spaces = (await this.listAll(`${CHAT_API}/spaces?pageSize=1000&filter=${filter}`, "spaces"))
+          .map((s) => s?.name)
+          .filter((n): n is string => typeof n === "string" && SPACE_NAME.test(n));
+        const subs = await this.listAll(`${subscriptionsUrl()}&pageSize=100`, "subscriptions");
+        const errors: any[] = [];
+        for (const space of spaces) {
+          const target = `//chat.googleapis.com/${space}`;
+          try {
+            await this.upkeepSubscription(target, subs.filter((s) => s?.targetResource === target));
+          } catch (err) {
+            errors.push(err);
+          }
+        }
+        this.setSpacesProblem(errors.length ? `${errors.length} of ${spaces.length} spaces failed, first error: ${describeEventsError(errors[0])}` : undefined);
+        return errors.length === 0;
+      } catch (err) {
+        this.setSpacesProblem(describeEventsError(err));
+        return false;
+      }
+    });
+  }
+
+  private subscribeSpace(space: string): Promise<void> {
+    return this.queueSpacesWork(async () => {
+      const target = `//chat.googleapis.com/${space}`;
+      try {
+        await this.upkeepSubscription(target, await this.listAll(subscriptionsUrl(target), "subscriptions"));
+      } catch (err) {
+        this.setSpacesProblem(`${space} failed: ${describeEventsError(err)}`);
+        this.scheduleEventsCheck(false);
+      }
+    });
+  }
+
+  private unsubscribeSpace(space: string): Promise<void> {
+    return this.queueSpacesWork(async () => {
+      try {
+        for (const sub of await this.listAll(subscriptionsUrl(`//chat.googleapis.com/${space}`), "subscriptions")) {
+          if (SUBSCRIPTION_NAME.test(sub?.name)) await this.api("DELETE", `${EVENTS_API}/${sub.name}`);
+        }
+      } catch (err: any) {
+        log.warn("googlechat", `could not delete the Events subscription for ${space}, it will expire by itself: ${err?.message || err}`);
+      }
+    });
+  }
+
+  /** One at a time, so a check and an added space can't both create the same subscription. */
+  private queueSpacesWork<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.spacesWork.then(work);
+    this.spacesWork = run.catch(() => {});
+    return run;
+  }
+
+  /** App mode keeps working on @mentions and DMs, so this shows next to the status instead of being an error. */
+  private setSpacesProblem(problem: string | undefined): void {
+    const detail = problem && `not hearing every space message, only @mentions: ${problem}`;
+    if (detail && detail !== this.spacesProblem) log.error("googlechat", detail);
+    this.spacesProblem = detail;
   }
 
   // --- API access for the googlechat tool ------------------------------------
@@ -1183,7 +1362,7 @@ export class GoogleChatInterface implements Interface {
         : { text: mdToGoogleChat(chunk) };
       if (target.thread) body.thread = { name: target.thread };
       try {
-        await this.api("POST", url, body);
+        this.learnAppId((await this.api("POST", url, body))?.sender);
         return;
       } catch (err: any) {
         if (err instanceof HttpError && err.status === 400 && this.useMarkdown && /markup/i.test(err.body)) {
