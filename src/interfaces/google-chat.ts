@@ -26,6 +26,9 @@ import { isNoReply, stripAnsi } from "../util.js";
  * kern keeps one Events API subscription per space the app is in. Unmentioned
  * messages must come from paired senders; @mentions still work for anyone.
  *
+ * Chat commands such as /restart run only for paired senders, in a DM or a
+ * group chat, never in a named space.
+ *
  * Config via env:
  *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
  *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
@@ -71,6 +74,7 @@ const AUTH_ERROR_RETRY_MS = 5 * 60_000;
 const REPLY_RETRIES = 9; // 151 s of backoff (1+2+4+8+16+30x4), all under the lease
 
 export const SPACE_ERROR_TEXT = "Something went wrong while handling that message.";
+export const COMMAND_REFUSED_TEXT = "Commands only work for people paired with me, in a DM or a group chat.";
 
 // Names from the event end up in request paths and logs, so only the shapes
 // Google actually uses are accepted.
@@ -331,6 +335,8 @@ export interface GoogleChatOptions {
   eventsTopic?: string;
   pairing?: PairingManager | null;
   maxEventAgeSec?: number;
+  /** Whether text is a chat command. Without it, anything that starts with / or ! counts as one. */
+  isCommand?: (text: string) => boolean;
   /** Test seams. */
   fetchImpl?: typeof fetch;
   tokenSource?: TokenSource;
@@ -430,6 +436,8 @@ export class GoogleChatInterface implements Interface {
   private messageTokens: TokenSource | null = null;
   private appId: string | null = null;
   private spacesProblem?: string;
+  /** Per space, the last message Google refused to let the app read. */
+  private refusedReads = new Map<string, string>();
   private spacesWork: Promise<unknown> = Promise.resolve();
 
   constructor(opts: GoogleChatOptions) {
@@ -726,13 +734,16 @@ export class GoogleChatInterface implements Interface {
         if (!live.acked) liveEntries.push(live);
         continue;
       }
+      const spaceName = name.slice(0, name.indexOf("/messages/"));
       let message: any;
       try {
         message = await this.messagesApi("GET", `${CHAT_API}/${name}`);
+        this.refusedReads.delete(spaceName);
       } catch (err: any) {
         if (this.messageTokens && !isTransient(err)) {
           // Not marked done: if it mentions the app, the app event still has to run.
           log.warn("googlechat", `cannot read ${name}: ${err?.message || err}`);
+          if (err?.status === 401 || err?.status === 403) this.readRefused(spaceName, name, err);
           continue;
         }
         if (err?.status === 404 || err?.status === 403) {
@@ -744,7 +755,6 @@ export class GoogleChatInterface implements Interface {
         log.warn("googlechat", `fetching ${name} failed, will retry on redelivery: ${err?.message || err}`);
         return;
       }
-      const spaceName = name.slice(0, name.indexOf("/messages/"));
       if (this.messageTokens && mentionsApp(message)) {
         // An @mention of this app also comes as an app event. Running it only from
         // there keeps it to one turn even across a /restart. Until the app's own ID
@@ -922,6 +932,23 @@ export class GoogleChatInterface implements Interface {
     // tell what is meant for it, and "@other-app /restart" must not run here. A command or a
     // bare mention sent to this app is still stripped.
     if (this.messageTokens && !dm && (overheard || !/^([/!]|$)/.test(text))) text = ev.message.text.trim();
+
+    // 7. Commands act on the whole agent, so they need a paired sender and a DM or
+    //    group chat. The reason is posted only if the app was @mentioned: a bare
+    //    /restart in a space could be meant for any agent there.
+    const paired = !this.pairing || this.pairing.isPaired(sender);
+    if (this.isCommand(text) && !(paired && (dm || space.spaceType === "GROUP_CHAT"))) {
+      log("googlechat", `refused command from ${sender} in ${space.name}`);
+      if (this.userMode || !overheard) this.markDone(key);
+      if (!overheard) {
+        this.detach(this.post(target, COMMAND_REFUSED_TEXT, key).catch((err) => {
+          log.warn("googlechat", `command notice failed: ${err?.message || err}`);
+        }));
+      }
+      await this.ack([ackId]);
+      return;
+    }
+
     const placeholders: string[] = [];
     // Google refuses an app the files of a message that doesn't @mention it, even with the approved scope.
     const filesRefused = overheard && !this.userMode;
@@ -943,6 +970,10 @@ export class GoogleChatInterface implements Interface {
     const entry: InflightEntry = { ackIds: [ackId], acked: false };
     this.inflight.set(key, entry);
     this.detach(this.runTurn({ key, entry, ev, space, user, sender, dm, target, text, placeholders, downloadable }));
+  }
+
+  private isCommand(text: string): boolean {
+    return /^[/!]/.test(text) && (this.opts.isCommand?.(text) ?? true);
   }
 
   /** Track background work so idle() can wait for it. */
@@ -1205,17 +1236,41 @@ export class GoogleChatInterface implements Interface {
           const target = `//chat.googleapis.com/${space}`;
           try {
             await this.upkeepSubscription(target, subs.filter((s) => s?.targetResource === target));
+            await this.retryRefusedRead(space);
           } catch (err) {
             errors.push(err);
           }
         }
-        this.setSpacesProblem(errors.length ? `${errors.length} of ${spaces.length} spaces failed, first error: ${describeEventsError(errors[0])}` : undefined);
-        return errors.length === 0;
+        for (const space of this.refusedReads.keys()) if (!spaces.includes(space)) this.refusedReads.delete(space);
+        if (errors.length) this.setSpacesProblem(`${errors.length} of ${spaces.length} spaces failed, first error: ${describeEventsError(errors[0])}`);
+        // A read refused while this ran has already set the problem.
+        else if (this.refusedReads.size === 0) this.setSpacesProblem(undefined);
+        return errors.length === 0 && this.refusedReads.size === 0;
       } catch (err) {
         this.setSpacesProblem(describeEventsError(err));
         return false;
       }
     });
+  }
+
+  /** Google can refuse to let the app read messages while the space's subscription stays active. */
+  private readRefused(space: string, message: string, err: any): void {
+    this.setSpacesProblem(`cannot read messages in ${space}: ${describeEventsError(err)}`);
+    // Only the first one brings the check forward, or a busy space would keep postponing it.
+    if (!this.refusedReads.has(space)) this.scheduleEventsCheck(false);
+    this.refusedReads.set(space, message);
+  }
+
+  /** Listing subscriptions doesn't use the approved scope, so read the refused message again. */
+  private async retryRefusedRead(space: string): Promise<void> {
+    const message = this.refusedReads.get(space);
+    if (!message) return;
+    try {
+      await this.messagesApi("GET", `${CHAT_API}/${message}`);
+    } catch (err: any) {
+      if (err?.status !== 404) throw err; // 404: deleted since
+    }
+    if (this.refusedReads.get(space) === message) this.refusedReads.delete(space);
   }
 
   private subscribeSpace(space: string): Promise<void> {

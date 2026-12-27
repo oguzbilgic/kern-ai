@@ -35,6 +35,14 @@ let _pluginCtx: PluginContext | null = null;
 let _runtime: Runtime | null = null;
 let _config: KernConfig | null = null;
 
+const CORE_COMMANDS = ["/restart", "/status", "/wyd", "/plugins", "/help"];
+
+/** Whether handleSlashCommand would run this text instead of passing it to the agent. */
+function isChatCommand(text: string): boolean {
+  const cmd = text.trim().replace(/^!/, "/");
+  return CORE_COMMANDS.includes(cmd) || plugins.getCommand(cmd) !== null;
+}
+
 async function handleSlashCommand(cmd: string, userId: string, iface: string, agentName: string, agentDir: string): Promise<string | null> {
   switch (cmd) {
     case "/restart": {
@@ -600,6 +608,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
       credentialsPath: resolveCredentialsPath(process.env),
       eventsTopic: process.env.GOOGLE_CHAT_EVENTS_TOPIC,
       pairing,
+      isCommand: isChatCommand,
       maxEventAgeSec: parseMaxEventAge(process.env.GOOGLE_CHAT_MAX_EVENT_AGE),
     });
     // start() is non-blocking: config errors set status "error"; the pull

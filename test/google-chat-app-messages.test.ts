@@ -136,6 +136,7 @@ async function setup(opts: {
     credentialsPath,
     eventsTopic: opts.eventsTopic === null ? undefined : opts.eventsTopic ?? TOPIC,
     pairing,
+    isCommand: (text) => ["/status", "!status", "/restart", "!restart"].includes(text),
     fetchImpl,
     now: () => NOW,
     sleep: async () => {},
@@ -294,14 +295,14 @@ test("a mention of another app isn't a mention of this one", async () => {
   assert.deepEqual(t.delivered.map((d) => d.text), ["@other /restart", "@other"], "text kept whole, so the command can't run here");
 });
 
-test("a command or a bare mention sent to this app is stripped", async () => {
-  const command = chatMessage("c1", ALICE, "@kern /status", { user: APP, argumentText: " /status" });
+test("text that starts with / or a bare mention sent to this app is stripped", async () => {
+  const command = chatMessage("c1", ALICE, "@kern /deploy", { user: APP, argumentText: " /deploy" });
   const bare = chatMessage("c2", ALICE, "@kern", { user: APP, argumentText: "" });
   const t = await setup({ messages: [command, bare] });
   await t.gc.handleReceived(appEvent(command));
   await t.gc.handleReceived(appEvent(bare));
   await t.gc.idle();
-  assert.deepEqual(t.delivered.map((d) => d.text), ["/status", "(mentioned with no message)"]);
+  assert.deepEqual(t.delivered.map((d) => d.text), ["/deploy", "(mentioned with no message)"]);
 });
 
 test("an @mentioned /restart can't run again from its Workspace event after the process restarts", async () => {
@@ -418,6 +419,16 @@ test("added to a space subscribes to it, removed deletes the subscription, and a
   assert.deepEqual(t.acks(), ["ack-added", "ack-removed", "ack-added", "ack-removed"]);
 });
 
+test("a command with no @mention doesn't run in a space, and nothing is posted", async () => {
+  const messages = [chatMessage("x1", ALICE, "/restart"), chatMessage("x2", ALICE, "!status")];
+  const t = await setup({ messages });
+  for (const m of messages) await t.gc.handleReceived(workspaceEvent(m, `ack-${m.name.slice(-2)}`));
+  await t.gc.idle();
+  assert.equal(t.delivered.length, 0);
+  assert.equal(t.posts().length, 0);
+  assert.deepEqual(t.acks(), ["ack-x1", "ack-x2"]);
+});
+
 // ---------------------------------------------------------------------------
 // Administrator approval
 // ---------------------------------------------------------------------------
@@ -464,4 +475,55 @@ test("missing or revoked approval is retried every 5 minutes, and the status cle
   await settle();
   assert.match(t.gc.statusDetail || "", /administrator/);
   await t.gc.stop();
+});
+
+test("a refused read with an active subscription shows in the status and is retried with the approved scope", async (ctx) => {
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = async () => { for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); };
+  for (const status of [401, 403]) {
+    let refused = true;
+    const messages = [chatMessage("rr1", ALICE, "one"), chatMessage("rr2", ALICE, "two")];
+    const t = await setup({ messages, subscriptions: [subscription("ROOM1", 6 * DAY)], refuse: () => refused ? { status, message: NOT_APPROVED } : undefined });
+    const reads = () => t.calls.filter((c) => c.url.includes("/messages/rr") && c.token === APP_MESSAGES_SCOPE).length;
+    await t.gc.start({ onMessage: t.onMessage });
+    await settle();
+    assert.equal(t.gc.statusDetail, undefined, "the subscription check alone finds nothing wrong");
+
+    await t.gc.handleReceived(workspaceEvent(messages[0]));
+    assert.deepEqual(t.acks(), ["ack-ws"]);
+    assert.match(t.gc.statusDetail || "", /only @mentions: cannot read messages in spaces\/ROOM1: .*administrator must grant the app/);
+
+    // A second refusal doesn't push the check back.
+    ctx.mock.timers.tick(4 * 60_000);
+    await t.gc.handleReceived(workspaceEvent(messages[1]));
+    assert.equal(reads(), 2);
+    ctx.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(reads(), 3);
+    assert.match(t.gc.statusDetail || "", /1 of 1 spaces failed.*administrator must grant the app/);
+
+    refused = false;
+    ctx.mock.timers.tick(5 * 60_000);
+    await settle();
+    assert.equal(reads(), 4);
+    assert.equal(t.gc.statusDetail, undefined);
+    ctx.mock.timers.tick(5 * 60_000);
+    await settle();
+    assert.equal(reads(), 4, "back to the 12-hour check");
+    assert.equal(t.writes().length, 0);
+    await t.gc.stop();
+  }
+});
+
+test("a deleted message, or a refused read in a space the app has left, leaves the status clean", async () => {
+  const m = chatMessage("gone", ALICE, "hi");
+  const deleted = await setup({ subscriptions: [subscription("ROOM1", 6 * DAY)] });
+  await deleted.gc.handleReceived(workspaceEvent(m));
+  assert.equal(deleted.gc.statusDetail, undefined);
+
+  const left = await setup({ messages: [m], spaces: [[]], refuse: () => ({ status: 403, message: "not a member" }) });
+  await left.gc.handleReceived(workspaceEvent(m));
+  assert.match(left.gc.statusDetail || "", /cannot read messages in spaces\/ROOM1/);
+  assert.equal(await left.gc.ensureSpaceSubscriptions(), true);
+  assert.equal(left.gc.statusDetail, undefined);
 });

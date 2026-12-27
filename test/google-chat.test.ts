@@ -12,6 +12,7 @@ import {
   mdToGoogleChat,
   parseMaxEventAge,
   resolveCredentialsPath,
+  COMMAND_REFUSED_TEXT,
   SPACE_ERROR_TEXT,
   isSafeResourceName,
   cleanLabel,
@@ -79,6 +80,7 @@ interface Call { method: string; url: string; body: any; signal?: AbortSignal }
 async function setup(opts: {
   paired?: boolean;
   hasAnyPaired?: boolean;
+  isCommand?: (text: string) => boolean;
   reply?: (msg: IncomingMessage) => Promise<string> | string;
   chatResponses?: Array<{ status: number; body?: string; networkError?: boolean }>;
   media?: Record<string, { body: Buffer; headers?: Record<string, string>; gate?: Promise<void> }>;
@@ -145,6 +147,7 @@ async function setup(opts: {
     subscription: SUB,
     credentialsPath: "",
     pairing,
+    isCommand: opts.isCommand,
     fetchImpl,
     tokenSource: { getToken: async () => "test-token" },
     now: () => NOW,
@@ -313,6 +316,36 @@ test("bare mention with no text is delivered as a placeholder", async () => {
   await t.gc.handleReceived(received(addonMessage({ space: ROOM, text: "@kern", argumentText: "", mention: true })));
   await t.gc.idle();
   assert.equal(t.delivered[0].text, "(mentioned with no message)");
+});
+
+test("commands run in DMs and group chats for paired senders, and never in a named space", async () => {
+  const group = { name: "spaces/GRP", spaceType: "GROUP_CHAT" };
+  const isCommand = (text: string) => ["/restart", "!status"].includes(text);
+  const bob = { name: "users/222", type: "HUMAN" };
+  for (const command of ["/restart", "!status"]) {
+    for (const [space, user, runs] of [
+      [DM, ALICE, true], [group, ALICE, true], [group, bob, false], [ROOM, ALICE, false], [ROOM, bob, false],
+      [{ name: "spaces/OLD", type: "ROOM" }, ALICE, false], [{ name: "spaces/UNKNOWN" }, ALICE, false],
+    ] as const) {
+      const t = await setup({ isCommand });
+      await t.gc.handleReceived(received(addonMessage({ space, user, text: `@kern ${command}`, argumentText: ` ${command}`, mention: true }), "ack-c"));
+      await t.gc.idle();
+      const label = `${command} from ${user.name} in ${space.name}`;
+      assert.deepEqual(t.delivered.map((d) => d.text), runs ? [command] : [], label);
+      assert.equal(t.posts().length, 1, label);
+      assert.equal(t.posts()[0].body.text === COMMAND_REFUSED_TEXT, !runs, label);
+      assert.deepEqual(t.calls.filter((c) => c.url.endsWith(":acknowledge")).flatMap((c) => c.body.ackIds), ["ack-c"], label);
+    }
+  }
+});
+
+test("other text that starts with / or ! still reaches the agent in a space", async () => {
+  const t = await setup({ isCommand: (text) => text === "/restart" });
+  for (const text of ["!important: read this", "/restart nginx please"]) {
+    await t.gc.handleReceived(received(addonMessage({ space: ROOM, text: `@kern ${text}`, argumentText: ` ${text}`, mention: true })));
+  }
+  await t.gc.idle();
+  assert.deepEqual(t.delivered.map((d) => d.text), ["!important: read this", "/restart nginx please"]);
 });
 
 test("group chat replies go to the space, not a thread", async () => {
