@@ -60,6 +60,17 @@ export class PairingManager {
     return this.data.paired.some((u) => u.userId === userId);
   }
 
+  /**
+   * Check if a user is an operator. `operators` (config.json) is the full list
+   * when set. Otherwise it is the first user paired, who is auto-paired as the
+   * operator, unless that is an unverified IRC nick, which anyone can claim.
+   */
+  isOperator(userId: string, iface: string, operators: string[] = []): boolean {
+    if (operators.length > 0) return operators.includes(userId);
+    const first = this.data.paired[0];
+    return first?.userId === userId && first.interface === iface && !/^irc:[^/]*\/~/.test(userId);
+  }
+
   // Check if this is the first user ever — auto-pair them
   hasAnyPairedUsers(): boolean {
     return this.data.paired.length > 0;

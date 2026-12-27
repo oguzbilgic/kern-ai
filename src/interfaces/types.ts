@@ -35,6 +35,8 @@ export interface IncomingMessage {
   interface: string;
   /** Human-readable channel label used in the agent-facing text prefix and SSE broadcast events. */
   channel?: string;
+  /** True in a one-to-one conversation. Unset counts as a shared room, where `/restart` is refused. */
+  isDirect?: boolean;
   /** Media files attached to the message. */
   attachments?: Attachment[];
 }

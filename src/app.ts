@@ -25,6 +25,7 @@ import { setIrcInterface } from "./plugins/irc/tools.js";
 import { SegmentIndex } from "./segments.js";
 import { logModelRoutes } from "./model.js";
 import { MemoryDB } from "./memory.js";
+import { BUILTIN_COMMANDS, refuseCommand } from "./commands.js";
 import { MessageQueue, type QueuedMessage } from "./queue.js";
 import { getStatusData as getStatusDataFn, setQueueStatusFn, setInterfaceStatusFn, setSegmentStatsFn, setPluginStatusFn, type InterfaceStatus } from "./tools/kern.js";
 import { plugins, type PluginContext } from "./plugins/index.js";
@@ -342,19 +343,27 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
   };
 
   // Helper to enqueue from any interface
-  const enqueueMessage = async (text: string, userId: string, iface: string, channel: string, onEvent?: (e: StreamEvent) => void, attachments?: import("./interfaces/types.js").Attachment[], chatId?: string) => {
+  const enqueueMessage = async (text: string, userId: string, iface: string, channel: string, onEvent?: (e: StreamEvent) => void, attachments?: import("./interfaces/types.js").Attachment[], chatId?: string, from: { trusted?: boolean; isDirect?: boolean } = {}) => {
     // Commands (/ or !) bypass the queue — instant response even if queue is busy
     const trimmed = text.trim();
     if (trimmed.startsWith("/") || trimmed.startsWith("!")) {
       const canonicalCmd = trimmed.startsWith("!") ? "/" + trimmed.slice(1) : trimmed;
-      const result = await handleSlashCommand(canonicalCmd, userId, iface, agentName, agentDir);
-      if (result !== null) {
-        server.broadcast({
-          type: "command-result" as any,
-          text: result,
-          command: trimmed,
-        });
-        return result;
+      // Only known commands go to the handler, so one missing from the list can't skip the check.
+      if (BUILTIN_COMMANDS.includes(canonicalCmd) || plugins.getCommand(canonicalCmd)) {
+        const refusal = refuseCommand(canonicalCmd, { userId, interface: iface, ...from }, pairing, config.operators);
+        if (refusal !== null) {
+          log.warn("kern", `refused ${canonicalCmd} from ${userId} via ${iface}${from.isDirect ? "" : " (shared room)"}`);
+          return refusal;
+        }
+        const result = await handleSlashCommand(canonicalCmd, userId, iface, agentName, agentDir);
+        if (result !== null) {
+          server.broadcast({
+            type: "command-result" as any,
+            text: result,
+            command: trimmed,
+          });
+          return result;
+        }
       }
     }
     return queue.enqueue({ text, userId, interface: iface, channel, chatId, attachments }, onEvent);
@@ -379,7 +388,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
   });
 
   server.setMessageHandler(async (text, userId, iface, channel, attachments) => {
-    await enqueueMessage(text, userId, iface, channel, undefined, attachments);
+    await enqueueMessage(text, userId, iface, channel, undefined, attachments, undefined, { trusted: true });
   });
 
   // History: return messages from session, paginated
@@ -509,7 +518,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     telegramBot = new TelegramInterface(telegramToken, pairing, config.telegramTools);
     await telegramBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -522,7 +531,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     slackBot = new SlackInterface(slackBotToken, slackAppToken, pairing);
     await slackBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", undefined, msg.attachments, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", undefined, msg.attachments, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -538,7 +547,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     // auth failures internally and reports via status/statusDetail.
     await matrixBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -554,7 +563,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     // and report via status/statusDetail.
     await nostrBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, undefined, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, undefined, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -570,7 +579,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     // start() is non-blocking — retries login with backoff on failure
     await discordBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId, { isDirect: msg.isDirect });
       },
     }).catch(() => {});
   }
@@ -585,7 +594,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     // reports via status/statusDetail.
     await ircBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, undefined, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, undefined, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -606,7 +615,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     // loop retries transient failures and reports via status/statusDetail.
     await googleChatBot.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", onEvent, msg.attachments, msg.chatId, { isDirect: msg.isDirect });
       },
     });
   }
@@ -732,7 +741,7 @@ export async function startApp(agentDir: string, forceCli = false): Promise<void
     const cli = new CliInterface();
     await cli.start({
       onMessage: async (msg, onEvent) => {
-        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", undefined, undefined, msg.chatId);
+        return enqueueMessage(msg.text, msg.userId, msg.interface, msg.channel || "", undefined, undefined, msg.chatId, { trusted: true });
       },
       history: runtime.getMessages(),
     });

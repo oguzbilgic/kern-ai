@@ -336,6 +336,7 @@ export class NostrInterface implements Interface {
           userId: sender,
           chatId: sender,
           interface: "nostr",
+          isDirect: true,
           channel: `nostr:${sender}`,
         },
         () => {}, // no streaming/typing in Nostr — final text only

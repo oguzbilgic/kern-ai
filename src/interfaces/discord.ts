@@ -240,6 +240,7 @@ export class DiscordInterface implements Interface {
               userId: senderId,
               chatId: channelId,
               interface: "discord",
+              isDirect: isDM,
               channel: channelLabel,
               attachments: attachments.length > 0 ? attachments : undefined,
             },

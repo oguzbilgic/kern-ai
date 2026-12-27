@@ -15,6 +15,21 @@ Both slash (`/`) and bang (`!`) prefixes are supported interchangeably:
 - **Unified output**: Output is formatted cleanly (typically structured YAML or monospace text) and broadcast back to the calling interface.
 - **Matrix / Slack / Discord friendly**: The `!` prefix prevents native client autocomplete from swallowing or hijacking commands (e.g., Matrix or Slack clients that intercept `/status`).
 
+## Who can run them
+
+Only operators can run chat commands, on every chat network:
+
+- **By default** the operator is the first user who paired with the agent.
+- **To choose them yourself**, list their user IDs in `operators` in `.kern/config.json` and restart. The list replaces the default, so include everyone who needs it, with one ID per network. `kern({ action: "users" })` shows paired user IDs and who is an operator.
+
+```json
+{ "operators": ["U0123ABCD", "@ana:example.com"] }
+```
+
+`/restart` also only works in a DM, so one message in a shared room can't restart several agents. A DM on Matrix is a room with only the agent and one other user.
+
+Anyone else's commands don't run and don't reach the agent. They get a short reply in a DM and no reply in a shared room, and the refusal is logged. The web UI, TUI and CLI are not restricted: reaching them already takes the agent's token or its host.
+
 ---
 
 ## Core Commands
@@ -54,7 +69,7 @@ Shows status, registered tools, routes, and active configuration for all loaded 
 
 ### /restart (or !restart)
 
-Restarts the agent process.
+Restarts the agent process. Only works in a DM (or the web UI, TUI or CLI).
 
 - Replies `Restarting.` first, so the calling interface sees confirmation before shutdown.
 - Then spawns `kern restart <agent directory>` as a detached process, using the same `node` binary the agent is running on and this package's own entry point. The directory is passed, never the agent name, and `PATH` is never consulted, so it works from any daemon environment.
