@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Breaking
-- **Only operators can run chat commands** ([#453](https://github.com/oguzbilgic/kern-ai/issues/453)) — `/restart`, `/status` and the other `/` and `!` commands used to run for anyone whose message reached the agent, including unpaired users in shared rooms. Now only operators can run them, and `/restart` only works in a DM. The operator is the first user who paired; to choose others, list their user IDs in the new `operators` config field. The web UI, TUI and CLI are unchanged.
+- **Only operators can run chat commands** ([#454](https://github.com/oguzbilgic/kern-ai/pull/454)) — `/restart`, `/status` and the other `/` and `!` commands used to run for anyone whose message reached the agent, including unpaired users in shared rooms. Now only operators can run them, and `/restart` only works in a DM. The operator is the first user who paired; to choose others, list their user IDs in the new `operators` config field. The web UI, TUI and CLI are unchanged.
 
 ## v0.46.0 (2026-12-25)
 
