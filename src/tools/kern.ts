@@ -142,6 +142,7 @@ export interface StatusData {
   nostr: string | null;
   discord: string | null;
   irc: string | null;
+  googlechat: string | null;
   segments: string | null;
   plugins: Record<string, any> | null;
 }
@@ -228,6 +229,7 @@ export function getStatusData(): StatusData {
     nostr: ifaceStr("nostr"),
     discord: ifaceStr("discord"),
     irc: ifaceStr("irc"),
+    googlechat: ifaceStr("googlechat"),
     segments: _getSegmentStats ? (() => {
       const ss = _getSegmentStats!();
       if (!ss) return "disabled";
@@ -281,6 +283,7 @@ export function formatStatus(data: StatusData): string {
   if (data.slack) ifaces.push(`  slack: ${data.slack}`);
   if (data.nostr) ifaces.push(`  nostr: ${data.nostr}`);
   if (data.irc) ifaces.push(`  irc: ${data.irc}`);
+  if (data.googlechat) ifaces.push(`  googlechat: ${data.googlechat}`);
   if (ifaces.length > 0) {
     lines.push("channels:");
     lines.push(...ifaces);
