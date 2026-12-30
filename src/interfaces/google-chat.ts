@@ -26,9 +26,6 @@ import { isNoReply, stripAnsi } from "../util.js";
  * kern keeps one Events API subscription per space the app is in. Unmentioned
  * messages must come from paired senders; @mentions still work for anyone.
  *
- * Chat commands such as /restart run only for paired senders, in a DM or a
- * group chat, never in a named space.
- *
  * Config via env:
  *   GOOGLE_CHAT_SUBSCRIPTION    projects/<project>/subscriptions/<sub>
  *   GOOGLE_CHAT_CREDENTIALS     key file path (falls back to GOOGLE_APPLICATION_CREDENTIALS)
@@ -74,7 +71,6 @@ const AUTH_ERROR_RETRY_MS = 5 * 60_000;
 const REPLY_RETRIES = 9; // 151 s of backoff (1+2+4+8+16+30x4), all under the lease
 
 export const SPACE_ERROR_TEXT = "Something went wrong while handling that message.";
-export const COMMAND_REFUSED_TEXT = "Commands only work for people paired with me, in a DM or a group chat.";
 
 // Names from the event end up in request paths and logs, so only the shapes
 // Google actually uses are accepted.
@@ -335,8 +331,6 @@ export interface GoogleChatOptions {
   eventsTopic?: string;
   pairing?: PairingManager | null;
   maxEventAgeSec?: number;
-  /** Whether text is a chat command. Without it, anything that starts with / or ! counts as one. */
-  isCommand?: (text: string) => boolean;
   /** Test seams. */
   fetchImpl?: typeof fetch;
   tokenSource?: TokenSource;
@@ -932,23 +926,6 @@ export class GoogleChatInterface implements Interface {
     // tell what is meant for it, and "@other-app /restart" must not run here. A command or a
     // bare mention sent to this app is still stripped.
     if (this.messageTokens && !dm && (overheard || !/^([/!]|$)/.test(text))) text = ev.message.text.trim();
-
-    // 7. Commands act on the whole agent, so they need a paired sender and a DM or
-    //    group chat. The reason is posted only if the app was @mentioned: a bare
-    //    /restart in a space could be meant for any agent there.
-    const paired = !this.pairing || this.pairing.isPaired(sender);
-    if (this.isCommand(text) && !(paired && (dm || space.spaceType === "GROUP_CHAT"))) {
-      log("googlechat", `refused command from ${sender} in ${space.name}`);
-      if (this.userMode || !overheard) this.markDone(key);
-      if (!overheard) {
-        this.detach(this.post(target, COMMAND_REFUSED_TEXT, key).catch((err) => {
-          log.warn("googlechat", `command notice failed: ${err?.message || err}`);
-        }));
-      }
-      await this.ack([ackId]);
-      return;
-    }
-
     const placeholders: string[] = [];
     // Google refuses an app the files of a message that doesn't @mention it, even with the approved scope.
     const filesRefused = overheard && !this.userMode;
@@ -970,10 +947,6 @@ export class GoogleChatInterface implements Interface {
     const entry: InflightEntry = { ackIds: [ackId], acked: false };
     this.inflight.set(key, entry);
     this.detach(this.runTurn({ key, entry, ev, space, user, sender, dm, target, text, placeholders, downloadable }));
-  }
-
-  private isCommand(text: string): boolean {
-    return /^[/!]/.test(text) && (this.opts.isCommand?.(text) ?? true);
   }
 
   /** Track background work so idle() can wait for it. */

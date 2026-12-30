@@ -484,7 +484,6 @@ docker run -v /srv/kern/kern-chat-sa.json:/run/secrets/kern-chat-sa.json:ro \
 
 ### Behavior
 
-- **[Chat commands](chat-commands.md)** such as `/restart` run only for paired senders, in a DM or a group chat. In a named space they never run: an @mentioned app replies with the reason, and a command with no @mention is ignored. This applies in user mode too.
 - **DMs** deliver every message. **Spaces and group chats** deliver only messages that @mention the app: Google Chat doesn't send apps the rest unless you turn on [every space message](#hearing-every-space-message-as-an-app). This differs from Slack, Matrix and IRC (which see every message) and matches Discord's default. The mention itself is stripped from the text.
 - **Replies** go to the same DM, or the same thread in a named space. Only the final reply is posted (no streamed intermediate text); Chat apps have no typing indicator.
 - **Formatting**: replies are sent as Markdown (`markupSyntax: MARKUP_SYNTAX_MARKDOWN`). If the API rejects that, kern converts to Chat's classic syntax (`*bold*`, `_italic_`, `<url|text>`) for the rest of the run.
@@ -515,7 +514,7 @@ Setup, on top of the steps above:
 What changes:
 
 - **Paired senders are heard without an @mention.** Unpaired senders are ignored silently unless they @mention the app, which still works for anyone in the space. Group-room rules and `NO_REPLY` apply, and each message heard is a turn.
-- **@mentions stay in the text** of space messages, so the agent can tell what was meant for it or for another app. Text that starts with `/` or `!`, or a bare mention, is still stripped. After a restart, a message that mentions only another app is skipped until kern has posted or been @mentioned once: that is how it learns its own user ID.
+- **@mentions stay in the text** of space messages, so the agent can tell what was meant for it or for another app. A command (`@app /status`) or a bare mention is still stripped. After a restart, a message that mentions only another app is skipped until kern has posted or been @mentioned once: that is how it learns its own user ID.
 - **Files need an @mention.** Google doesn't let an app download files from messages that don't mention it. The agent sees the file's name and can ask for it to be sent again with a mention.
 - **Subscriptions follow the app.** kern creates the missing ones at startup and when the app is added to a space, deletes a space's when the app is removed, and checks every 12 hours to renew any with less than 2 days left (they last up to 7). DMs need none.
 - **If approval is missing or revoked**, or Google refuses to let the app read a message, DMs and @mentions keep working. The log and `kern status` show what Google refused, and kern tries again every 5 minutes. Messages sent in the meantime aren't delivered later.

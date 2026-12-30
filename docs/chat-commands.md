@@ -13,7 +13,6 @@ Both slash (`/`) and bang (`!`) prefixes are supported interchangeably:
 
 - **Runtime-handled**: Intercepted at the message queue layer (`enqueueMessage`). They are **never sent to the LLM**, cost zero tokens, and execute immediately.
 - **Unified output**: Output is formatted cleanly (typically structured YAML or monospace text) and broadcast back to the calling interface.
-- **Google Chat**: commands run only for paired senders, in a DM or a group chat, never in a named space.
 - **Matrix / Slack / Discord friendly**: The `!` prefix prevents native client autocomplete from swallowing or hijacking commands (e.g., Matrix or Slack clients that intercept `/status`).
 
 ---

@@ -121,22 +121,6 @@ function msg(space: string, id: string, sender: any, text: string, thread?: stri
   };
 }
 
-test("user mode: a paired sender's command runs in a group chat but not in a named space", async () => {
-  const messages = {
-    "spaces/ROOM/messages/1": msg("spaces/ROOM", "1", ALICE, "/restart"),
-    "spaces/GRP/messages/2": msg("spaces/GRP", "2", ALICE, "/restart"),
-  };
-  const t = await setup({ messages, spaces: { "spaces/GRP": "GROUP_CHAT" } });
-  await t.gc.handleReceived(created("spaces/ROOM/messages/1", "ack-1"));
-  await t.gc.idle();
-  assert.equal(t.delivered.length, 0);
-  assert.equal(t.posts().length, 0);
-  assert.deepEqual(t.acks(), ["ack-1"]);
-  await t.gc.handleReceived(created("spaces/GRP/messages/2", "ack-2"));
-  await t.gc.idle();
-  assert.deepEqual(t.delivered.map((d) => [d.text, d.chatId]), [["/restart", "spaces/GRP"]]);
-});
-
 // ---------------------------------------------------------------------------
 // Credentials
 // ---------------------------------------------------------------------------

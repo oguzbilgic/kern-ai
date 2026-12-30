@@ -136,7 +136,6 @@ async function setup(opts: {
     credentialsPath,
     eventsTopic: opts.eventsTopic === null ? undefined : opts.eventsTopic ?? TOPIC,
     pairing,
-    isCommand: (text) => ["/status", "!status", "/restart", "!restart"].includes(text),
     fetchImpl,
     now: () => NOW,
     sleep: async () => {},
@@ -295,14 +294,14 @@ test("a mention of another app isn't a mention of this one", async () => {
   assert.deepEqual(t.delivered.map((d) => d.text), ["@other /restart", "@other"], "text kept whole, so the command can't run here");
 });
 
-test("text that starts with / or a bare mention sent to this app is stripped", async () => {
-  const command = chatMessage("c1", ALICE, "@kern /deploy", { user: APP, argumentText: " /deploy" });
+test("a command or a bare mention sent to this app is stripped", async () => {
+  const command = chatMessage("c1", ALICE, "@kern /status", { user: APP, argumentText: " /status" });
   const bare = chatMessage("c2", ALICE, "@kern", { user: APP, argumentText: "" });
   const t = await setup({ messages: [command, bare] });
   await t.gc.handleReceived(appEvent(command));
   await t.gc.handleReceived(appEvent(bare));
   await t.gc.idle();
-  assert.deepEqual(t.delivered.map((d) => d.text), ["/deploy", "(mentioned with no message)"]);
+  assert.deepEqual(t.delivered.map((d) => d.text), ["/status", "(mentioned with no message)"]);
 });
 
 test("an @mentioned /restart can't run again from its Workspace event after the process restarts", async () => {
@@ -417,16 +416,6 @@ test("added to a space subscribes to it, removed deletes the subscription, and a
   await t.gc.idle();
   assert.equal(t.writes().length, before);
   assert.deepEqual(t.acks(), ["ack-added", "ack-removed", "ack-added", "ack-removed"]);
-});
-
-test("a command with no @mention doesn't run in a space, and nothing is posted", async () => {
-  const messages = [chatMessage("x1", ALICE, "/restart"), chatMessage("x2", ALICE, "!status")];
-  const t = await setup({ messages });
-  for (const m of messages) await t.gc.handleReceived(workspaceEvent(m, `ack-${m.name.slice(-2)}`));
-  await t.gc.idle();
-  assert.equal(t.delivered.length, 0);
-  assert.equal(t.posts().length, 0);
-  assert.deepEqual(t.acks(), ["ack-x1", "ack-x2"]);
 });
 
 // ---------------------------------------------------------------------------
