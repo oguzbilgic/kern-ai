@@ -381,6 +381,30 @@ test("chunkForGoogleChat closes and reopens a code fence across a split", () => 
   }
 });
 
+test("fences inside a pasted diff are content, not fences", () => {
+  const added = Array.from({ length: 300 }, (_, i) => `+line ${i} of the new section`);
+  const diff = ["@@ -1,3 +1,307 @@", " ```bash", " npm test", " ```", "+```python", "+print('new')", "+```", "+", ...added].join("\n");
+
+  assert.equal(formatForGoogleChat("```diff\n" + diff + "\n```"), "```\n" + diff + "\n```");
+
+  const chunks = chunkForGoogleChat(formatForGoogleChat("```diff\n" + diff + "\n```"));
+  assert.ok(chunks.length > 1);
+  for (const c of chunks) {
+    assert.ok(c.length <= 4000);
+    assert.ok(c.startsWith("```\n") && c.endsWith("\n```"), "every chunk is a code block");
+  }
+  assert.equal(chunks.map((c) => c.slice(4, -4)).join("\n"), diff);
+});
+
+test("a code block in a list item ends where it should", () => {
+  const list = "1. Run this:\n- ```bash\n  npm test\n  ```\n";
+  assert.equal(formatForGoogleChat(list), list.replace("bash", ""));
+
+  const chunks = chunkForGoogleChat(formatForGoogleChat(list) + "prose here\n".repeat(600), 4000);
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks.slice(1).every((c) => !c.includes("```")), "prose after the block isn't fenced");
+});
+
 test("chunkForGoogleChat: short text is one chunk; no whitespace is hard cut", () => {
   assert.deepEqual(chunkForGoogleChat("hi"), ["hi"]);
   const chunks = chunkForGoogleChat("x".repeat(9000), 4000);

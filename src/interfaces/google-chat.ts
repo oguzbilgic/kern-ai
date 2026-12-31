@@ -228,11 +228,31 @@ function mapOutsideCode(text: string, fn: (prose: string) => string): string {
   return parts.map((part, i) => (i % 2 === 1 ? part : fn(part))).join("");
 }
 
+/**
+ * The fence still open after `line` (with whatever came before it on its line),
+ * or "" outside a code block. Only a bare fence indented no further than the
+ * opening one closes a block, so the "+```" and " ```" lines of a pasted diff
+ * are content.
+ */
+function nextFence(open: string, line: string): string {
+  if (!open) return line.match(/^(?:\s|>|[-*+]\s|\d+[.)]\s)*`{3,}(?=[^`]*$)/)?.[0] ?? "";
+  const close = line.match(/^([\s>]*)(`{3,})\s*$/);
+  if (!close) return open;
+  const indent = open.indexOf("`");
+  return close[1].length <= indent && close[2].length >= open.length - indent ? "" : open;
+}
+
 /** Markdown mode: Chat renders markdown itself; only strip ANSI and fence language tags. */
 export function formatForGoogleChat(text: string): string {
-  let s = stripAnsi(text);
-  s = s.replace(/```[a-zA-Z0-9_+-]+\n/g, "```\n");
-  return s;
+  let fence = "";
+  return stripAnsi(text)
+    .split("\n")
+    .map((line) => {
+      const opens = !fence;
+      fence = nextFence(fence, line);
+      return opens && fence ? line.replace(/(`{3,})[a-zA-Z0-9_+-]+$/, "$1") : line;
+    })
+    .join("\n");
 }
 
 /**
@@ -268,9 +288,11 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
   const FENCE_RESERVE = 8; // room for "\n```" closing and "```\n" reopening
   const chunks: string[] = [];
   let remaining = text;
+  let fence = "";
   while (remaining.length > 0) {
-    if (remaining.length <= limit) {
-      chunks.push(remaining.trimEnd());
+    const head = fence && `${fence.slice(fence.indexOf("`"))}\n`;
+    if (head.length + remaining.length <= limit) {
+      chunks.push(head + remaining.trimEnd());
       break;
     }
     const budget = limit - FENCE_RESERVE;
@@ -284,16 +306,12 @@ export function chunkForGoogleChat(text: string, limit = CHUNK_LIMIT): string[] 
       const prev = remaining.charCodeAt(idx - 1);
       if (prev >= 0xd800 && prev <= 0xdbff) idx--;
     }
-    let chunk = remaining.slice(0, idx).trimEnd();
+    const body = remaining.slice(0, idx);
     // Remove only the single newline separating the chunks so leading indentation
     // on the next line (e.g. Python/YAML inside a code block) is preserved.
     remaining = remaining.slice(idx).replace(/^\n/, "");
-    const fences = (chunk.match(/```/g) || []).length;
-    if (fences % 2 === 1) {
-      chunk += "\n```";
-      remaining = "```\n" + remaining;
-    }
-    chunks.push(chunk);
+    fence = body.split("\n").reduce(nextFence, fence);
+    chunks.push(head + (fence ? `${body}\n${fence.slice(fence.indexOf("`"))}` : body.trimEnd()));
   }
   return chunks.filter((c) => c.trim().length > 0);
 }
