@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixes
+- **Empty notes summaries** (refs [#399](https://github.com/oguzbilgic/kern-ai/issues/399)): the daily notes summary now uses `summaryModel` instead of the chat model, and an empty response is logged as an error instead of being cached over the last good summary.
+
 ## v0.46.0 (2026-12-25)
 
 ### Features

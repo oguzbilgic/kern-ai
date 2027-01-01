@@ -176,7 +176,7 @@ export class MemoryDB {
 
   getLatestSummary(type: string): { source_key: string; text: string } | null {
     const row = this.db.prepare(
-      "SELECT source_key, text FROM summaries WHERE type = ? ORDER BY id DESC LIMIT 1"
+      "SELECT source_key, text FROM summaries WHERE type = ? AND text != '' ORDER BY id DESC LIMIT 1"
     ).get(type) as { source_key: string; text: string } | undefined;
     return row ?? null;
   }

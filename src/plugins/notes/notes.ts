@@ -3,7 +3,7 @@ import { join } from "path";
 import { existsSync } from "fs";
 import { generateText } from "ai";
 import { log } from "../../log.js";
-import { createModel } from "../../model.js";
+import { createSummaryModel, resolveSummaryModel } from "../../model.js";
 import type { KernConfig } from "../../config.js";
 import type { MemoryDB } from "../../memory.js";
 
@@ -24,15 +24,17 @@ async function listNotes(notesDir: string): Promise<string[]> {
 
 // Generate summary from notes content
 async function generateSummary(notes: string, config: KernConfig): Promise<string> {
-  const model = createModel(config);
   const result = await generateText({
-    model,
+    model: createSummaryModel(config),
     messages: [
       { role: "user", content: `${SUMMARY_PROMPT}\n\n${notes}` },
     ],
     maxOutputTokens: 1000,
+    providerOptions: resolveSummaryModel(config).provider === "ollama" ? { openai: { think: false } } : undefined,
   });
-  return result.text;
+  const summary = result.text.trim();
+  if (!summary) throw new Error(`model returned empty text (finish reason: ${result.finishReason})`);
+  return summary;
 }
 
 // Background regeneration — fire and forget
