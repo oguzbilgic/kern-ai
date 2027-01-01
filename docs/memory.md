@@ -21,6 +21,8 @@ Together these mean the agent boots with awareness of what happened recently —
 
 The rolling summary is cached in the memory database. It regenerates when the latest note filename changes (once per day). On cache miss, the stale summary is served immediately while regeneration runs in the background — the first message of the day is never blocked.
 
+It is written by `summaryModel`. An empty response is logged as an error and never cached, so the last good summary stays in use. If this happens repeatedly with a thinking model, set `summaryModel` to a non-thinking one.
+
 ## Heartbeat
 
 The runtime sends a `[heartbeat]` message periodically (default every 60 minutes, configurable via `heartbeatInterval`). The agent uses this to:

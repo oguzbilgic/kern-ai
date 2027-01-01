@@ -46,6 +46,7 @@ export const notesPlugin: KernPlugin = {
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify(result));
           } catch (err: any) {
+            log.error("notes", `summary generation failed: ${err.message}`);
             res.writeHead(500, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: err.message }));
           }
